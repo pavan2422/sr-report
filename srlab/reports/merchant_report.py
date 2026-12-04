@@ -33,6 +33,11 @@ APP_NAMES = {"GOOGLE PAY": "Google Pay", "PHONEPE": "PhonePe", "PAYTM": "Paytm",
 NO_BANK = "No bank recorded"
 FLOW_NAMES = {"INTENT": "Intent", "QR": "QR", "COLLECT": "Collect"}
 NOT_SENT = "Bank not sent by PG: "
+BIN_UNKNOWN = "Issuer not known (card BIN not in our BIN list)"
+
+
+def _is_spec(c):   # polars: rows that are not a real bank (always shown last, with a note)
+    return c.cast(pl.Utf8).str.starts_with(NOT_SENT) | (c.cast(pl.Utf8) == BIN_UNKNOWN)
 
 UD_LABEL = "Customer dropped (did not complete)"
 UD_TEXT = ("Customer started the payment but did not finish it. We have no information on why: the system only "
@@ -240,7 +245,7 @@ SEG_FMT = ["int", "pct", "pct", "pct", "pct", "text", "text"]
 
 
 def _special(v) -> bool:
-    return v is None or str(v).startswith(NOT_SENT)
+    return v is None or str(v).startswith(NOT_SENT) or v == BIN_UNKNOWN
 
 
 def _seg_rows(sub: pl.DataFrame, key: str, kind: str, avg_sr, label_fn=None, top_n=TOP_ROWS, alts=None,
@@ -248,11 +253,11 @@ def _seg_rows(sub: pl.DataFrame, key: str, kind: str, avg_sr, label_fn=None, top
     """cols: 'full' (top failure + note), 'top' (top failure only), 'none' (numbers only)."""
     cols = cols or ("full" if notes else "none")
     st = stats(sub, [key])
-    spec = st.filter(pl.col(key).is_null() | pl.col(key).cast(pl.Utf8).str.starts_with(NOT_SENT)).sort("n", descending=True)
-    st = st.filter(pl.col(key).is_not_null() & ~pl.col(key).cast(pl.Utf8).str.starts_with(NOT_SENT)).sort("n", descending=True)
+    spec = st.filter(pl.col(key).is_null() | _is_spec(pl.col(key))).sort("n", descending=True)
+    st = st.filter(pl.col(key).is_not_null() & ~_is_spec(pl.col(key))).sort("n", descending=True)
     avg_nd = stats(sub, []).row(0, named=True)["sr_nd"]
     if kind == "bank":  # banks are compared with the SR of attempts that reached a bank
-        known = sub.filter(pl.col(key).is_not_null() & ~pl.col(key).cast(pl.Utf8).str.starts_with(NOT_SENT))
+        known = sub.filter(pl.col(key).is_not_null() & ~_is_spec(pl.col(key)))
         if known.height:
             k = stats(known, []).row(0, named=True)
             avg_sr, avg_nd = k["sr"], k["sr_nd"]
@@ -293,9 +298,16 @@ def _seg_rows(sub: pl.DataFrame, key: str, kind: str, avg_sr, label_fn=None, top
     for r in spec.iter_rows(named=True):   # no bank / bank not sent by the PG: always last, with an explanation
         n = r["n"]
         if r[key] is None:
-            name = NO_BANK if kind in ("bank", "issuer") else "Not available"
+            name = NO_BANK if kind in ("bank", "issuer") else "Country not known" if kind == "geo" else "Not available"
             note = ("These attempts never reached a bank (mostly customers who left before paying), so they carry "
-                    "the user drops." if kind in ("bank", "issuer") else "Value not recorded for these attempts.")
+                    "the user drops." if kind in ("bank", "issuer") else
+                    "The card's BIN (first digits) is not in our BIN list, so its country and issuing bank could not "
+                    "be looked up. Their SR is still counted in every other table." if kind == "geo" else
+                    "Value not recorded for these attempts.")
+        elif r[key] == BIN_UNKNOWN:
+            name = BIN_UNKNOWN
+            note = ("The card's BIN (first digits) is not in our BIN list, so its issuing bank could not be looked up. "
+                    "Their SR is still counted in every other table.")
         else:
             name = str(r[key])
             note = ("This PG does not send the customer's bank to us, so these payments cannot be split by bank. "
@@ -733,12 +745,14 @@ def _prep(df: pl.DataFrame) -> pl.DataFrame:
                 .otherwise(None))
     d = d.with_columns(
         pl.when(pl.col("rmode") == "UPI").then(upi_bank if "remitter_bank" in d.columns else rb)
+        .when(pl.col("rmode").str.contains("Card") & _col(d, "bankname").is_null() & reached)
+        .then(pl.lit(BIN_UNKNOWN))
         .otherwise(_col(d, "bankname")).alias("bank_seg"),
         pl.when(pl.col("rmode") == "UPI").then(_col(d, "sub_category").str.replace("UPI_", ""))
         .otherwise(None).alias("flow_seg"),
         _col(d, "cardtype").alias("cardtype"), _col(d, "pg").alias("pg"),
         _col(d, "amount_category").alias("amount_category"),
-        _col(d, "card_category").alias("card_category"))
+        _col(d, "card_category").replace({"IPG": "INTERNATIONAL", "UNKNOWN": None}).alias("card_category"))
     return d
 
 

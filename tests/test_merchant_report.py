@@ -92,3 +92,14 @@ def test_failure_codes():
     assert upi_code("U69 :: 1 :: COLLECT EXPIRED", None) == "U69"
     assert explain(True, "Z9::INSUFFICIENT FUNDS", None, None, None, None)[0] == "Insufficient balance"
     assert explain(False, "x", None, "Customer did not enter OTP", "Customer", None)[0] == "OTP / 3DS not completed"
+
+
+def test_card_with_unknown_bin_is_labelled_not_unknown():
+    extra = "MERCHANT,1,6211,2026-11-02T12:00:00,SUCCESS,CREDIT_CARD,Visa,PAYNEXT3DS,,VISA,,,,,,,,,,1k-10k,7,1"
+    df, dq = load(("\n".join([HDR] + ROWS + [extra]) + "\n").encode())
+    wb = load_workbook(io.BytesIO(build_merchant_report(df, dq.mcc_peers, dq.mcc)))
+    first = [r[0] for r in wb["Credit Card"].iter_rows(values_only=True) if r[0]]
+    assert "UNKNOWN" not in first and "IPG" not in first
+    assert "Country not known" in first
+    assert "Issuer not known (card BIN not in our BIN list)" in first
+    assert "No bank recorded" not in first
