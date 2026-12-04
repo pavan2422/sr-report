@@ -80,6 +80,44 @@ UPI_CODES: dict[str, tuple[str, str, str, str]] = {
     "XW": ("Compliance violation", "Beneficiary bank flagged a compliance rule", MERCH, S_MERCH),
     "TM": ("Requestor blocked", "Collect request declined as the requestor is blocked", MERCH, S_MERCH),
     "UP": ("UPI app timeout", "Timeout at the customer's UPI app (PSP)", PSP, S_TECH),
+    # added 2026-12-04 from a week of platform UPI failures (NPCI v2.4.10 + pgerrorcodes mapping)
+    "U31": ("Credit failed (merchant side)", "Customer was debited but the credit to the merchant failed; "
+            "for TPV merchants this can be a payment from a non-registered account", MERCH, S_MERCH),
+    "U03": ("Net debit cap exceeded", "Customer's bank's net debit cap for UPI was exceeded", BANK, S_BANK),
+    "U14": ("Encryption error", "Encryption error between the UPI app and NPCI", TECH, S_TECH),
+    "U29": ("Address resolution failed", "The UPI ID could not be resolved to an account", CUST, S_CUST),
+    "U54": ("Credential mismatch", "Transaction ID or amount in the PIN block did not match the request", TECH, S_TECH),
+    "U92": ("Customer's UPI app not available", "The payer's UPI app (PSP) was not reachable", PSP, S_TECH),
+    "UT": ("Customer's bank timeout", "Customer's bank did not respond in time", TECH, S_TECH),
+    "S94": ("Bank slow to respond", "The bank or UPI app took too long to respond", TECH, S_TECH),
+    "S95": ("Network issue at bank", "Network timeout between the bank and the UPI switch", TECH, S_TECH),
+    "S96": ("Customer's bank unavailable", "Request could not be sent to the customer's bank (remitter dispatch "
+            "failed)", TECH, S_TECH),
+    "S97": ("Customer's bank unavailable", "Request could not be sent to the customer's bank (address resolution "
+            "dispatch failed)", TECH, S_TECH),
+    "HS3": ("Bank security module error", "Customer's bank had a security module (HSM) communication error",
+            TECH, S_TECH),
+    "M16": ("Declined by NPCI risk model", "NPCI's risk model declined the payment", BANK,
+            "Risk decline. We check if it is concentrated on one app, bank or amount band."),
+    "M3": ("Customer account blocked or frozen", "Customer's account is blocked or frozen", CUST, S_CUST),
+    "B1": ("Mobile number changed at bank", "Mobile number linked to the customer's account was changed or removed",
+           CUST, S_CUST),
+    "AM": ("UPI PIN not set", "Customer has not set a UPI PIN for this account", CUST, S_CUST),
+    "XC": ("Wrong UPI PIN", "Customer entered an incorrect UPI PIN", CUST, S_CUST),
+    "XH": ("Account does not exist", "Customer's account does not exist at their bank", CUST, S_CUST),
+    "XJ": ("Function not supported by customer's bank", "Customer's bank does not support this request", BANK, S_BANK),
+    "XB": ("Invalid transaction (customer's bank)", "Customer's bank could not find a valid response for the request",
+           BANK, S_BANK),
+    "XR": ("Restricted account", "Customer's bank restricted this account for the payment", BANK, S_BANK),
+    "XV": ("Compliance decline (customer's bank)", "Customer's bank declined for a compliance reason", BANK, S_MERCH),
+    "YC": ("Do not honour (customer's bank)", "Customer's bank declined without a specific reason", BANK, S_BANK),
+    "ZU": ("Bank limit exceeded", "Limit set by the customer's bank was exceeded", CUST, S_CUST),
+    "ZX": ("Inactive or dormant account", "Customer's account is inactive or dormant", CUST, S_CUST),
+    "NO": ("Original request not found", "Bank found no original request for this debit or credit", TECH, S_TECH),
+    "FP": ("New user freeze period", "Customer is a first-time UPI user still in the bank's freeze period", CUST,
+           S_CUST),
+    "FL": ("First payment limit exceeded", "Amount is above the limit for a new UPI user's first payments", CUST,
+           S_CUST),
 }
 
 # ---------------------------------------------------------------------------- cards / net banking (pgerrorcodes.reason)
@@ -148,7 +186,7 @@ TEXT_RULES = [
     (("OTP", "AUTHENTICATION"), "customer_did_not_enter_otp"),
     (("CVV",), "invalid_cvv"),
     (("EXPIR",), "invalid_expiry_date"),
-    (("FRAUD", "RISK"), "transaction_declined_due_to_suspected_fraud"),
+    (("FRAUD", "RISK", "BLACKLIST"), "risk_denied"),
     (("REVERS",), "transaction_reversed"),
     (("DECLINED", "TRANSACTION FAILED", "FAILED RESPONSE"), "declined_by_bank"),
 ]

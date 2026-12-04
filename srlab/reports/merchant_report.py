@@ -237,7 +237,8 @@ SEG_HDR = ["Attempts", "Share of attempts", "SR", "SR excl. user drops", "User d
 SEG_FMT = ["int", "pct", "pct", "pct", "pct", "text", "text"]
 
 
-def _seg_rows(sub: pl.DataFrame, key: str, kind: str, avg_sr, label_fn=None, top_n=TOP_ROWS, alts=None) -> list[list]:
+def _seg_rows(sub: pl.DataFrame, key: str, kind: str, avg_sr, label_fn=None, top_n=TOP_ROWS, alts=None,
+              notes: bool = True) -> list[list]:
     st = stats(sub, [key]).sort([pl.col(key).is_null(), pl.col("n")], descending=[False, True])
     avg_nd = stats(sub, []).row(0, named=True)["sr_nd"]
     if kind == "bank":  # banks are compared with the SR of attempts that reached a bank
@@ -274,22 +275,27 @@ def _seg_rows(sub: pl.DataFrame, key: str, kind: str, avg_sr, label_fn=None, top
                               ud_share=r["ud"] / r["n"] if r["n"] else 0, sr_nd=r["sr_nd"], avg_nd=avg_nd)])
     if other is not None and other.height:
         n, s, ud = int(other["n"].sum()), int(other["s"].sum()), int(other["ud"].sum())
-        rows.append([f"Others ({other.height} more)", n, n / tot, s / n if n else None,
-                     s / (n - ud) if n - ud else None, ud / n if n else None, "-", "Many small segments combined."])
+        names = ", ".join(str(label_fn(x) if label_fn else x) for x in other.get_column(key).to_list())
+        rows.append([f"Others ({other.height})", n, n / tot, s / n if n else None,
+                     s / (n - ud) if n - ud else None, ud / n if n else None, "-", f"Includes: {names}."])
         if nb is not None and nb.height:  # the no-bank row sits after the cut-off: keep it, last
             r = nb.row(0, named=True)
             rows.append([NO_BANK if kind == "bank" else "Not available", r["n"], r["n"] / tot, r["sr"], r["sr_nd"],
                          r["ud"] / r["n"] if r["n"] else None, "-",
                          "These attempts never reached a bank (mostly customers who left before paying), so they "
                          "carry the user drops." if kind == "bank" else "Value not recorded for these attempts."])
+    if not notes:
+        rows = [r[:6] for r in rows]
     return rows
 
 
-def _seg_table(sh: Sheet, title: str, first_col: str, sub: pl.DataFrame, key: str, kind: str, avg_sr, **kw):
+def _seg_table(sh: Sheet, title: str, first_col: str, sub: pl.DataFrame, key: str, kind: str, avg_sr,
+               notes: bool = True, **kw):
     if key not in sub.columns or sub.get_column(key).drop_nulls().is_empty():
         return
     sh.section(title)
-    sh.table([first_col] + SEG_HDR, _seg_rows(sub, key, kind, avg_sr, **kw), ["text"] + SEG_FMT)
+    k = len(SEG_HDR) if notes else 5
+    sh.table([first_col] + SEG_HDR[:k], _seg_rows(sub, key, kind, avg_sr, notes=notes, **kw), ["text"] + SEG_FMT[:k])
 
 
 # ------------------------------------------------------------------------------------------------ mode sheet
@@ -376,7 +382,7 @@ def _mode_sheet(wb, mode: str, d: pl.DataFrame, mcc_sr, hide_pg: bool, period: s
     # ---- 4 PG
     if not hide_pg and "pg" in d.columns:
         alts = [(r["pg"], r["sr"], r["n"]) for r in stats(d, ["pg"]).iter_rows(named=True)]
-        _seg_table(sh, "4. PG-wise SR", "Payment gateway (PG)", d, "pg", "pg", sr, alts=alts)
+        _seg_table(sh, "4. PG-wise SR", "Payment gateway (PG)", d, "pg", "pg", sr, alts=alts, notes=False)
 
     # ---- 5 bank
     bank_title = {"UPI": ("5. Remitter bank SR (customer's bank)", "Remitter bank"),
@@ -387,9 +393,9 @@ def _mode_sheet(wb, mode: str, d: pl.DataFrame, mcc_sr, hide_pg: bool, period: s
     order = {"0-1k": 0, "1k-10k": 1, "10k-50k": 2, "50k-1L": 3, "1L-2L": 4, ">2L": 5}
     if "amount_category" in d.columns:
         sh.section("6. Amount band SR")
-        rows = _seg_rows(d, "amount_category", "amount", sr, top_n=10)
+        rows = _seg_rows(d, "amount_category", "amount", sr, top_n=10, notes=False)
         rows.sort(key=lambda x: order.get(str(x[0]), 9))
-        sh.table(["Amount (Rs)"] + SEG_HDR, rows, ["text"] + SEG_FMT)
+        sh.table(["Amount (Rs)"] + SEG_HDR[:5], rows, ["text"] + SEG_FMT[:5])
 
     # ---- 7 failures
     _failure_table(sh, d, tot["n"], tot["s"])
@@ -468,7 +474,7 @@ def _upi_apps(sh: Sheet, d: pl.DataFrame):
                                  "request in time.")]
     rows += [row(x, [x]) for x in big]
     if small:
-        rows.append(row(f"Other small apps ({len(small)})", small, "Many small apps combined."))
+        rows.append(row(f"Other small apps ({len(small)})", small, "Includes: " + ", ".join(small) + "."))
     sh.table(["UPI app", "Attempts", "Share of all attempts", "SR", "Intent share", "Collect share", "SR on intent",
               "SR on collect", "Collect expired (% of app attempts)", "What it means / suggestion"], rows,
              ["text", "int", "pct", "pct", "pct", "pct", "pct", "pct", "pct", "text"], total_first=True)
@@ -490,7 +496,13 @@ def _failure_table(sh: Sheet, d: pl.DataFrame, n_all: int, n_succ: int):
                 .agg(pl.col("w").sum().alias("k")).sort("k", descending=True))
         top_msg = {}
         for r in msgs.iter_rows(named=True):
-            top_msg.setdefault(r["fail_label"], []).append(r["_m"])
+            top_msg.setdefault(r["fail_label"], []).append((r["_m"], r["k"]))
+
+        def msg_cell(lst):
+            if len(lst) == 1:
+                return lst[0][0]
+            return "\n".join(f"{m} ({k:,})" for m, k in lst)
+        later = []
         seen, shown = set(), 0
         for r in g.iter_rows(named=True):
             if r["fail_label"] in seen:     # same label reached through two mappings: merge counts
@@ -500,18 +512,21 @@ def _failure_table(sh: Sheet, d: pl.DataFrame, n_all: int, n_succ: int):
                         row[4] = row[3] / n_all
                 continue
             if shown >= TOP_ROWS:
-                break
+                later.append((r["fail_label"], r["k"]))
+                continue
             seen.add(r["fail_label"])
             shown += 1
-            m = top_msg.get(r["fail_label"], ["-"])
-            msg = m[0][:120] + (f" (+{len(m) - 1} more messages)" if len(m) > 1 else "")
-            if r["fail_label"] == UD_LABEL:
-                msg = "User dropped and did not complete the two factor authentication"
+            msg = msg_cell(top_msg.get(r["fail_label"], [("-", 0)]))
             rows.append([r["fail_label"], msg, r["fail_meaning"], r["k"], r["k"] / n_all, r["fail_side"],
                          r["fail_suggest"]])
         rest = n_all - sum(x[3] for x in rows)
         if rest > 0:
-            rows.append(["Other reasons", "-", "Smaller failure reasons combined", rest, rest / n_all, "Mixed",
+            parts = {}
+            for lab, k in later:
+                parts[lab] = parts.get(lab, 0) + k
+            rows.append(["Other reasons", "\n".join(f"{lab} ({k:,})" for lab, k in
+                                                   sorted(parts.items(), key=lambda x: -x[1])) or "-",
+                         "Smaller failure reasons combined (listed with their attempts)", rest, rest / n_all, "Mixed",
                          "Many small reasons; none is large on its own."])
     sh.table(["Reason", "Error code / bank message (TXMSG)", "What it means", "Attempts", "% of all attempts",
               "Whose side", "Suggestion"], rows, ["text", "text", "text", "int", "pct", "text", "text"],

@@ -60,6 +60,10 @@ def test_workbook_layout_and_totals():
     rows = list(wb["UPI"].iter_rows(values_only=True))
     paytm = next(r for r in rows if r[0] == "Paytm")
     assert paytm[8] == 70 / 210  # 60 FAILED U69 + 10 USER_DROPPED 'U69::Expired' (Axis style)
+    assert "more messages" not in txt and "more)" not in txt
+    for title in ("4. PG-WISE SR", "6. AMOUNT BAND SR"):
+        i = next(k for k, r in enumerate(rows) if r[0] == title)
+        assert "Top failure reason" not in rows[i + 1] and "What it means / suggestion" not in rows[i + 1]
     assert "State Bank of India" in txt and "No bank recorded" in txt
     assert "Insufficient funds" in " ".join(str(c) for r in wb["Net Banking"].iter_rows(values_only=True) for c in r if c)
     mcc = {r[0]: r for r in wb["MCC Avg SR"].iter_rows(values_only=True) if r[0] in ("UPI", "Credit Card")}
