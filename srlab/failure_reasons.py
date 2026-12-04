@@ -163,12 +163,21 @@ _CODE = re.compile(r"^[A-Z0-9]{2,4}$")
 def upi_code(txmsg: str | None, pgerrorcode: str | None) -> str | None:
     """NPCI code from 'U30::YE::DEBIT HAS BEEN FAILED' style txmsg (prefers the specific sub-code)."""
     parts = [p.strip().upper() for p in (txmsg or "").split("::")]
-    if parts and parts[0] in {"U30", "U19", "NULL", ""} and len(parts) > 1 and parts[1] in UPI_CODES:
+    if parts and parts[0] in {"REQUEST_EXPIRED", "EXPIRED"}:  # Kotak sends REQUEST_EXPIRED
+        return "U69"
+    if parts and parts[0] not in UPI_CODES and len(parts) > 1 and parts[1] in UPI_CODES:  # 'NA::U69::..', 'U30::YE::..'
+        return parts[1]
+    if parts and parts[0] in {"U30", "U19"} and len(parts) > 1 and parts[1] in UPI_CODES:
         return parts[1]
     if parts and _CODE.match(parts[0] or "") and parts[0] != "NULL":
         return parts[0]
     pc = (pgerrorcode or "").strip().upper()
     return pc if _CODE.match(pc) else None
+
+
+def is_collect_expiry(txmsg: str | None, pgerrorcode: str | None) -> bool:
+    """Expired collect request. Axis and Kotak record these with status USER_DROPPED, not FAILED."""
+    return upi_code(txmsg, pgerrorcode) == "U69" or "EXPIRED" in (txmsg or "").upper()
 
 
 def _norm(s: str | None) -> str:

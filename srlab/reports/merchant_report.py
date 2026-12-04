@@ -20,7 +20,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from ..failure_reasons import IFSC_BANKS, explain
+from ..failure_reasons import IFSC_BANKS, UPI_CODES, explain, is_collect_expiry
 
 MODES = ["UPI", "Credit Card", "Debit Card", "Prepaid Card", "Net Banking"]
 MIN_N = 100          # below this many attempts a segment note says "small sample"
@@ -63,7 +63,9 @@ def add_failure_labels(df: pl.DataFrame) -> pl.DataFrame:
     sigs = d.filter(pl.col("_st") != "SUCCESS").select(keys).unique()
     out = []
     for r in sigs.iter_rows(named=True):
-        if r["_st"] == "USER_DROPPED":
+        if r["_st"] == "USER_DROPPED" and r["_upi"] and is_collect_expiry(r["_txmsg"], r["_pgerrorcode"]):
+            lab = UPI_CODES["U69"]  # some PGs (Axis, Kotak) report an expired collect as a user drop
+        elif r["_st"] == "USER_DROPPED":
             lab = (UD_LABEL, UD_TEXT, "Customer / checkout", UD_SUGGEST)
         elif r["_st"] != "FAILED" and not r["_txmsg"] and not r["_error_reason"]:
             lab = ("Pending / incomplete", "No final response was received for these attempts", "Not known yet",
