@@ -39,10 +39,10 @@ The team flow is: open [question 23625](https://metabase.cashfree.com/question/2
 start and end date (both inclusive) and modes, **download CSV**, upload it here, open **📑 Merchant SR Report**, click
 **Build merchant report**.
 
-The query ([`srlab/sources/sr_report_card.sql`](srlab/sources/sr_report_card.sql)) is aggregated in Redshift (a
-month for a large MID is ~75k rows, ~2 min) and returns:
+The query ([`srlab/sources/sr_report_card.sql`](srlab/sources/sr_report_card.sql)) is aggregated per day in Redshift (a
+month for a large MID is ~30k rows, 5 MB, 20-80 s) and returns:
 
-- merchant rows (`row_type = MERCHANT`): hour × status × mode × PG × bank × card network/country × **UPI flow
+- merchant rows (`row_type = MERCHANT`): day × status × mode × PG × bank × card network/country × **UPI flow
   (intent/collect)** × **UPI app** × **remitter bank** × error (txmsg, PG error code, mapped reason and source) ×
   amount band, with `cnt`
 - MCC peer rows (`row_type = MCC_PEERS`): every other merchant with the same MCC, same dates and modes, daily, for

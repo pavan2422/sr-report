@@ -153,10 +153,15 @@ def prepare(raw: pl.DataFrame) -> tuple[pl.DataFrame, DataQuality]:
     return df, dq
 
 
+def day_grain(df: pl.DataFrame) -> bool:
+    """True when every txtime is midnight, i.e. the upload is aggregated per day (question 23625 v3)."""
+    return df.height > 0 and int(df.select((pl.col("txtime").dt.time() != pl.time(0)).sum()).item()) == 0
+
+
 def _detect_partial_day(df: pl.DataFrame, dq: DataQuality) -> None:
     """Flag the last day if its data stops early AND its volume is well below normal."""
     daily = df.group_by("Day").agg(pl.col("w").sum().alias("n"), pl.col("txtime").max().alias("last")).sort("Day")
-    if daily.height < 3:
+    if daily.height < 3 or day_grain(df):  # day-level pulls carry no time of day to judge from
         return
     last = daily.row(-1, named=True)
     typical = daily.head(daily.height - 1).tail(7).get_column("n").median()

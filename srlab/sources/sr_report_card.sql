@@ -1,5 +1,5 @@
 -- Metabase question 23625 "SR REPORT DATA" (db 45, Redshift). Download the result as CSV and upload it to the SR report app.
--- Aggregated: one row per hour x status x mode x PG x bank x card attrs x UPI app/flow/remitter bank x error x amount band, with cnt.
+-- Aggregated: one row per day x status x mode x PG x bank x card attrs x UPI app/flow/remitter bank x error x amount band, with cnt.
 -- row_type = 'MERCHANT' rows are the selected MIDs. row_type = 'MCC_PEERS' rows are all OTHER merchants with the same MCC
 -- (same dates and modes, daily grain), used for the "MCC Avg SR" sheet.
 -- INIT_FAILED is excluded everywhere. Raw VPAs / card numbers never leave the warehouse.
@@ -15,6 +15,9 @@ WITH t AS (
 e AS (
   SELECT CFE.transactionid, MIN(CFE.pgerrorcodeid) AS eid
   FROM cfsellers.cftransactionerrors CFE JOIN t ON CFE.transactionid = t.id
+  WHERE 1 = 1
+    [[AND CFE.txtime >= {{start_date}}]]
+    [[AND CFE.txtime < DATEADD(day, 1, {{end_date}})]]
   GROUP BY 1
 ),
 u AS (
@@ -23,6 +26,9 @@ u AS (
          NULLIF(UPPER(JSON_EXTRACT_PATH_TEXT(m.value, 'remitterBank')), '') AS remitter_bank
   FROM cfsellers.transactionmetadata m JOIN t ON m.transactionid = t.id
   WHERE m.keyid = 3 AND t.paymentmode LIKE '%UPI%'
+    -- date filter on addedon lets Redshift skip old blocks (10x faster); addedon = txtime + 0-1 min
+    [[AND m.addedon >= {{start_date}}]]
+    [[AND m.addedon < DATEADD(hour, 25, {{end_date}})]]
 ),
 mids AS (SELECT DISTINCT merchantid FROM t),
 mcc AS (
@@ -37,7 +43,7 @@ peers AS (
   GROUP BY 1
 )
 SELECT 'MERCHANT' AS row_type, t.merchantid, mcc.mcc,
-       DATE_TRUNC('hour', t.txtime) AS txtime,
+       DATE_TRUNC('day', t.txtime) AS txtime,
        t.txstatus, t.paymentmode, PM.display, t.pg,
        CASE WHEN t.paymentmode LIKE '%UPI%' THEN NULL ELSE t.bankname END AS bankname,
        t.cardtype, t.cardcountry,
@@ -69,6 +75,8 @@ SELECT 'MCC_PEERS', NULL, peers.mcc,
        COUNT(*), SUM(amount)
 FROM cfsellers.cftransactions JOIN peers ON peers.merchantid = cfsellers.cftransactions.merchantid
 WHERE txstatus != 'INIT_FAILED'
+  -- IN (subquery) first lets Redshift filter the big table before the join (about 9x faster than a plain join)
+  AND cfsellers.cftransactions.merchantid IN (SELECT merchantid FROM peers)
   [[AND txtime >= {{start_date}}]]
   [[AND txtime < DATEADD(day, 1, {{end_date}})]]
   [[AND {{paymentmode}}]]

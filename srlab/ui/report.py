@@ -23,7 +23,10 @@ def render(df: pl.DataFrame):
     with c1:
         share_with_merchant = st.checkbox("Share with Merchant (Remove PG Data)", value=False)
     with c2:
-        run_hourly = st.checkbox("Get Hourly SR Report")
+        from ..data import day_grain
+        hourly_ok = not day_grain(df)
+        run_hourly = st.checkbox("Get Hourly SR Report", disabled=not hourly_ok,
+                                 help=None if hourly_ok else "This file is day-level (question 23625), so no hours.")
     with c3:
         per_merchant = st.checkbox("Break down per merchant (MID)", value=True,
                                    help="Untick for platform-level sheets (e.g. SR by PG across all merchants).")
