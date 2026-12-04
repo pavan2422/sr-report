@@ -33,6 +33,34 @@ hits the cap is split in half and re-run automatically. Raw VPAs never leave the
 handle after `@` is returned. The engine treats aggregated and transaction-level data identically
 (this is covered by tests).
 
+## Merchant SR Report (new, first tab)
+
+The team flow is: open [question 23625](https://metabase.cashfree.com/question/23625-sr-report-data), enter MID(s),
+start and end date (both inclusive) and modes, **download CSV**, upload it here, open **📑 Merchant SR Report**, click
+**Build merchant report**.
+
+The query ([`srlab/sources/sr_report_card.sql`](srlab/sources/sr_report_card.sql)) is aggregated in Redshift (a
+month for a large MID is ~75k rows, ~2 min) and returns:
+
+- merchant rows (`row_type = MERCHANT`): hour × status × mode × PG × bank × card network/country × **UPI flow
+  (intent/collect)** × **UPI app** × **remitter bank** × error (txmsg, PG error code, mapped reason and source) ×
+  amount band, with `cnt`
+- MCC peer rows (`row_type = MCC_PEERS`): every other merchant with the same MCC, same dates and modes, daily, for
+  the **MCC Avg SR** sheet
+
+The workbook has the same layout for UPI, Credit Card, Debit Card, Prepaid Card and Net Banking:
+
+| Sheet | What is in it |
+|---|---|
+| Summary | SR and SR excl. user drops per mode vs MCC average, with a one-line reading |
+| One sheet per mode | Key takeaways · 1 top-level view · 2 daily (and weekly) trend · 3 flow / type split (UPI flow overall + UPI app table; card network + domestic/international) · 4 PG-wise SR · 5 bank SR (UPI remitter bank, card issuer, NB bank) · 6 amount bands · 7 payment failure analysis (reason, bank message, what it means, attempts, share, whose side, suggestion) |
+| MCC Avg SR | merchant vs MCC peers by mode, mode × PG (same PG), UPI flow, card network, and daily |
+
+Every table has a "What it means / suggestion" column. Suggestions are generic and soft ("may improve SR, to be
+confirmed after a trial") so the file can be shared; tick "Share with merchant" to drop PG sections.
+Failure explanations live in [`srlab/failure_reasons.py`](srlab/failure_reasons.py) (NPCI codes v2.4.10 and the
+pgerrorcodes reasons for cards and net banking). If "Other / unmapped failure" gets large, add the code there.
+
 ## Tabs
 
 - **🔎 Investigate**: pick two periods (presets or custom). You get:

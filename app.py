@@ -18,14 +18,15 @@ import streamlit as st
 
 from srlab.data import load, prepare
 from srlab.metrics import vol
-from srlab.ui import explore, investigate, report
+from srlab.ui import explore, investigate, merchant, report
 from srlab.ui.common import global_filters
 
 st.set_page_config(page_title="Payment SR Analysis", layout="wide")
 st.title("SR Report Generator - Product Ops")
 
 METABASE_LINK = ("https://metabase.cashfree.com/question/23625-sr-report-data?merchantid=&start_date=&end_date="
-                 "&paymentmode=NET_BANKING&paymentmode=DEBIT_CARD&paymentmode=UPI&paymentmode=CREDIT_CARD")
+                 "&paymentmode=UPI&paymentmode=CREDIT_CARD&paymentmode=DEBIT_CARD&paymentmode=PREPAID_CARD"
+                 "&paymentmode=NET_BANKING")
 CLASSIC_MAX_ROWS = 600_000   # the classic pandas tabs were limited to ~60 MB files; same order of magnitude
 
 
@@ -133,9 +134,12 @@ def main():
 
     fdf = global_filters(df)
     classic_ok = not dq.aggregated and df.height <= CLASSIC_MAX_ROWS
-    names = ["🔎 Investigate", "📈 Explore", "⚖️ Compare", "🚨 Anomalies", "📊 Report Generator",
+    names = ["📑 Merchant SR Report", "🔎 Investigate", "📈 Explore", "⚖️ Compare", "🚨 Anomalies", "📊 Report Generator",
              "🔍 Insights & RCA (classic)", "📝 Smart Summary (classic)", "🧪 Data quality"]
     tabs = st.tabs(names)
+    with tabs[0]:
+        merchant.render(fdf, dq)
+    tabs = tabs[1:]
     with tabs[0]:
         investigate.render(fdf, dq.partial_last_day)
     with tabs[1]:

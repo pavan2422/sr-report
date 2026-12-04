@@ -51,6 +51,8 @@ class DataQuality:
     max_time: datetime | None = None
     partial_last_day: date | None = None
     partial_last_day_note: str = ""
+    mcc_peers: pl.DataFrame | None = None   # MCC peer benchmark rows (row_type = MCC_PEERS), enriched
+    mcc: str = ""
 
     @property
     def warnings(self) -> list[str]:
@@ -90,6 +92,17 @@ def prepare(raw: pl.DataFrame) -> tuple[pl.DataFrame, DataQuality]:
     """Clean + enrich a raw text dataframe. Returns (df, data-quality report)."""
     dq = DataQuality(rows_read=raw.height)
     df = _clean_names(raw)
+    peers = None
+    if "row_type" in df.columns:  # question 23625 v3: merchant rows + MCC peer benchmark rows
+        rt = pl.col("row_type").cast(pl.Utf8).str.strip_chars().str.to_uppercase()
+        peers = df.filter(rt == "MCC_PEERS").drop("row_type")
+        df = df.filter(rt != "MCC_PEERS").drop("row_type")
+        if "mcc" in df.columns:
+            mccs = sorted({str(m) for m in df.get_column("mcc").drop_nulls().unique().to_list()})
+            dq.mcc = ", ".join(mccs)
+        if peers.height:
+            peers = peers.with_columns(("MCC " + pl.col("mcc").cast(pl.Utf8).fill_null("?")).alias("merchantid"))
+            dq.mcc_peers, _ = prepare(peers)
     dq.missing_required = [c for c in REQUIRED_COLUMNS if c not in df.columns]
     if dq.missing_required:
         return df.head(0), dq
@@ -99,13 +112,14 @@ def prepare(raw: pl.DataFrame) -> tuple[pl.DataFrame, DataQuality]:
     if "transactionid" in df.columns:
         df = df.with_columns(pl.col("transactionid").cast(pl.Utf8).str.replace_all(",", "").str.strip_chars())
     upper_cols = ["paymentmode", "txstatus", "bankname", "cardtype", "cardcountry", "pg", "txmsg",
-                  "display", "pgerrorcode"]
+                  "display", "pgerrorcode", "upi_app", "upi_flow", "remitter_bank"]
     df = df.with_columns([
         pl.col(c).cast(pl.Utf8).str.strip_chars().str.to_uppercase().replace({"NAN": None, "NONE": None, "": None})
         for c in upper_cols if c in df.columns
     ])
-    if "cferrordescription" in df.columns:
-        df = df.with_columns(pl.col("cferrordescription").cast(pl.Utf8).str.strip_chars())
+    for c in ["cferrordescription", "error_source", "error_reason", "mcc"]:
+        if c in df.columns:
+            df = df.with_columns(pl.col(c).cast(pl.Utf8).str.strip_chars().replace({"": None}))
 
     # --- time ------------------------------------------------------------------
     df = df.with_columns(parse_txtime(pl.col("txtime")).alias("_t"))
@@ -224,6 +238,8 @@ def enrich(df: pl.DataFrame) -> pl.DataFrame:
     else:
         df = df.with_columns(pl.col("upi_handle").cast(pl.Utf8).str.strip_chars().str.to_lowercase())
     df = df.with_columns(pl.col("upi_handle").replace(PSP_MAP).alias("psp_app")).drop("cardnumber")
+    if "upi_app" in df.columns:  # app name from transactionmetadata (keyid 3 'psp'), better than the handle
+        df = df.with_columns(pl.coalesce([pl.col("upi_app").str.to_titlecase(), pl.col("psp_app")]).alias("psp_app"))
 
     cc = pl.col("cardcountry")
     geo = pl.when(cc.is_null()).then(pl.lit("UNKNOWN")).when(cc == "IN").then(pl.lit("DOMESTIC")).otherwise(pl.lit("IPG"))
@@ -233,7 +249,8 @@ def enrich(df: pl.DataFrame) -> pl.DataFrame:
     geo_suffix = pl.when(cc.is_null()).then(pl.lit("_UNKNOWN_GEO")).when(cc == "IN").then(pl.lit("_DOMESTIC")).otherwise(pl.lit("_INTERNATIONAL"))
     df = df.with_columns(
         pl.when(pl.col("mode_family") == "UPI")
-        .then(pl.when(bn.is_not_null()).then(pl.lit("UPI_INTENT")).otherwise(pl.lit("UPI_COLLECT")))
+        .then(pl.lit("UPI_") + pl.col("upi_flow") if "upi_flow" in df.columns else
+              pl.when(bn.is_not_null()).then(pl.lit("UPI_INTENT")).otherwise(pl.lit("UPI_COLLECT")))
         .when(is_card).then(pm + geo_suffix)
         .when(pm == "NET_BANKING").then(pl.when(bn.is_in(list(TIER_1_BANKS))).then(pl.lit("NB_TIER_1")).otherwise(pl.lit("NB_TIER_2")))
         .otherwise(pl.lit("OTHER")).alias("sub_category"))
@@ -252,6 +269,7 @@ def enrich(df: pl.DataFrame) -> pl.DataFrame:
 
     # Low-cardinality text -> Categorical for memory (sorting must cast back to Utf8)
     cat_cols = ["paymentmode", "txstatus", "bankname", "cardtype", "cardcountry", "pg", "display", "pgerrorcode",
+                "upi_flow", "remitter_bank", "error_source", "error_reason",
                 "mode_family", "bank_tier", "upi_handle", "psp_app", "card_category", "sub_category",
                 "amount_category", "failure_category", "Month", "Week", "Hour", "Display_Date"]
     return df.with_columns([pl.col(c).cast(pl.Categorical) for c in cat_cols if c in df.columns])
