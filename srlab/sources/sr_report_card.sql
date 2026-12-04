@@ -47,7 +47,9 @@ SELECT 'MERCHANT' AS row_type, t.merchantid, mcc.mcc,
        t.txstatus, t.paymentmode, PM.display, t.pg,
        CASE WHEN t.paymentmode LIKE '%UPI%' THEN NULL ELSE t.bankname END AS bankname,
        t.cardtype, t.cardcountry,
-       CASE WHEN t.paymentmode LIKE '%UPI%' THEN CASE WHEN NULLIF(t.bankname, '') IS NULL THEN 'COLLECT' ELSE 'INTENT' END END AS upi_flow,
+       -- UPI flow from bankname: blank = collect, 'qrcode' / 'podQrCode' = QR, 'link' (and anything else) = intent
+       CASE WHEN t.paymentmode LIKE '%UPI%' THEN CASE WHEN NULLIF(t.bankname, '') IS NULL THEN 'COLLECT'
+            WHEN LOWER(t.bankname) LIKE '%qr%' THEN 'QR' ELSE 'INTENT' END END AS upi_flow,
        u.upi_app, u.remitter_bank,
        CASE WHEN t.txstatus <> 'SUCCESS' THEN t.txmsg END AS txmsg,
        CASE WHEN t.txstatus <> 'SUCCESS' THEN PEC.pgerrorcode END AS pgerrorcode,
@@ -70,7 +72,8 @@ UNION ALL
 
 SELECT 'MCC_PEERS', NULL, peers.mcc,
        DATE_TRUNC('day', txtime), txstatus, paymentmode, NULL, pg, NULL, cardtype, cardcountry,
-       CASE WHEN paymentmode LIKE '%UPI%' THEN CASE WHEN NULLIF(bankname, '') IS NULL THEN 'COLLECT' ELSE 'INTENT' END END,
+       CASE WHEN paymentmode LIKE '%UPI%' THEN CASE WHEN NULLIF(bankname, '') IS NULL THEN 'COLLECT'
+            WHEN LOWER(bankname) LIKE '%qr%' THEN 'QR' ELSE 'INTENT' END END,
        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
        COUNT(*), SUM(amount)
 FROM cfsellers.cftransactions JOIN peers ON peers.merchantid = cfsellers.cftransactions.merchantid

@@ -45,10 +45,10 @@ def test_new_format_splits_peers_and_keeps_counts():
 def test_workbook_layout_and_totals():
     df, dq = _load()
     wb = load_workbook(io.BytesIO(build_merchant_report(df, dq.mcc_peers, dq.mcc, merchant_name="Test")))
-    assert wb.sheetnames == ["Summary", "UPI", "Credit Card", "Net Banking", "MCC Avg SR"]
+    assert wb.sheetnames == ["Summary", "UPI", "Credit Card", "Net Banking", "Cards detailed failures", "MCC Avg SR"]
     for name, total in [("UPI", 1250), ("Credit Card", 350), ("Net Banking", 100)]:
         rows = [r for r in wb[name].iter_rows(values_only=True)]
-        i = next(k for k, r in enumerate(rows) if r[0] == "7. PAYMENT FAILURE ANALYSIS")
+        i = next(k for k, r in enumerate(rows) if str(r[0]).startswith("6. PAYMENT FAILURE ANALYSIS"))
         body = []
         for r in rows[i + 2:]:
             if r[0] is None or not isinstance(r[3], int):
@@ -61,7 +61,7 @@ def test_workbook_layout_and_totals():
     paytm = next(r for r in rows if r[0] == "Paytm")
     assert paytm[8] == 70 / 210  # 60 FAILED U69 + 10 USER_DROPPED 'U69::Expired' (Axis style)
     assert "more messages" not in txt and "more)" not in txt
-    for title in ("4. PG-WISE SR", "6. AMOUNT BAND SR"):
+    for title in ("3. PG-WISE SR", "5. AMOUNT BAND SR"):
         i = next(k for k, r in enumerate(rows) if r[0] == title)
         assert "Top failure reason" not in rows[i + 1] and "What it means / suggestion" not in rows[i + 1]
     assert "State Bank of India" in txt and "No bank recorded" in txt

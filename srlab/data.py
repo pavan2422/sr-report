@@ -255,7 +255,8 @@ def enrich(df: pl.DataFrame) -> pl.DataFrame:
     df = df.with_columns(
         pl.when(pl.col("mode_family") == "UPI")
         .then(pl.lit("UPI_") + pl.col("upi_flow") if "upi_flow" in df.columns else
-              pl.when(bn.is_not_null()).then(pl.lit("UPI_INTENT")).otherwise(pl.lit("UPI_COLLECT")))
+              pl.when(bn.is_null()).then(pl.lit("UPI_COLLECT"))
+              .when(bn.str.to_lowercase().str.contains("qr")).then(pl.lit("UPI_QR")).otherwise(pl.lit("UPI_INTENT")))
         .when(is_card).then(pm + geo_suffix)
         .when(pm == "NET_BANKING").then(pl.when(bn.is_in(list(TIER_1_BANKS))).then(pl.lit("NB_TIER_1")).otherwise(pl.lit("NB_TIER_2")))
         .otherwise(pl.lit("OTHER")).alias("sub_category"))
