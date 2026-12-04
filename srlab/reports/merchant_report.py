@@ -244,6 +244,10 @@ SEG_HDR = ["Attempts", "Share of attempts", "SR", "SR excl. user drops", "User d
 SEG_FMT = ["int", "pct", "pct", "pct", "pct", "text", "text"]
 
 
+def _real_pg():
+    return pl.col("pg").is_not_null() & ~pl.col("pg").cast(pl.Utf8).str.to_uppercase().is_in(["N/A", "NA", ""])
+
+
 def _special(v) -> bool:
     return v is None or str(v).startswith(NOT_SENT) or v == BIN_UNKNOWN
 
@@ -391,8 +395,9 @@ def _mode_sheet(wb, mode: str, d: pl.DataFrame, mcc_sr, hide_pg: bool, period: s
 
     # ---- 4 PG
     if not hide_pg and "pg" in d.columns:
-        alts = [(r["pg"], r["sr"], r["n"]) for r in stats(d, ["pg"]).iter_rows(named=True)]
-        _seg_table(sh, "3. PG-wise SR", "Payment gateway (PG)", d, "pg", "pg", sr, alts=alts, notes=False)
+        dp = d.filter(_real_pg()) if "Card" in mode else d   # cards: leave out attempts with no PG (N/A)
+        alts = [(r["pg"], r["sr"], r["n"]) for r in stats(dp, ["pg"]).iter_rows(named=True)]
+        _seg_table(sh, "3. PG-wise SR", "Payment gateway (PG)", dp, "pg", "pg", sr, alts=alts, notes=False)
 
     # ---- 5 bank
     if mode == "UPI":
@@ -635,7 +640,8 @@ def _cards_detail_sheet(wb, d: pl.DataFrame, hide_pg: bool, period: str):
             first = r["fail_label"] != last
             last = r["fail_label"]
             rows.append([r["fail_label"] if first else "", r["lt"] if first else "",
-                         r["lt"] / n_mode[mode] if first else ""] + ([] if hide_pg else [r["pg"]]) +
+                         r["lt"] / n_mode[mode] if first else ""] + ([] if hide_pg else [
+                            r["pg"] if r["pg"] and str(r["pg"]).upper() not in ("N/A", "NA") else "-"]) +
                         [r["_c"], r["_m"], r["k"], r["k"] / n_mode[mode]])
         sh.table(hdr, rows, fm)
 
@@ -647,7 +653,8 @@ def _cards_detail_sheet(wb, d: pl.DataFrame, hide_pg: bool, period: str):
     for key, nm in dims:
         if key not in cards.columns:
             continue
-        st = stats(cards, ["rmode", key]).filter((pl.col("s") == 0) & pl.col(key).is_not_null())
+        src = cards.filter(_real_pg()) if key == "pg" else cards
+        st = stats(src, ["rmode", key]).filter((pl.col("s") == 0) & pl.col(key).is_not_null())
         for r in st.sort("n", descending=True).iter_rows(named=True):
             sub = f.filter((pl.col("rmode") == r["rmode"]) & (pl.col(key) == r[key]))
             top = (sub.group_by("fail_label").agg(pl.col("w").sum().alias("k")).sort("k", descending=True).head(3))

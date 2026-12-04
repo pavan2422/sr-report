@@ -103,3 +103,14 @@ def test_card_with_unknown_bin_is_labelled_not_unknown():
     assert "Country not known" in first
     assert "Issuer not known (card BIN not in our BIN list)" in first
     assert "No bank recorded" not in first
+
+
+def test_card_pg_table_leaves_out_na_pg():
+    extra = "MERCHANT,1,6211,2026-11-02T12:00:00,FAILED,CREDIT_CARD,Visa,N/A,HDFC BANK,VISA,IN,,,,,,,,,1k-10k,3,1"
+    df, dq = load(("\n".join([HDR] + ROWS + [extra]) + "\n").encode())
+    wb = load_workbook(io.BytesIO(build_merchant_report(df, dq.mcc_peers, dq.mcc)))
+    rows = list(wb["Credit Card"].iter_rows(values_only=True))
+    i = next(k for k, r in enumerate(rows) if str(r[0]).startswith("3. PG-WISE"))
+    j = next(k for k, r in enumerate(rows) if str(r[0]).startswith("4. "))
+    pg_cells = [str(r[0]).upper() for r in rows[i:j] if r[0]]
+    assert not any(c in ("N/A", "NOT AVAILABLE") for c in pg_cells)
