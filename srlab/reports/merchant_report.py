@@ -1,14 +1,10 @@
 """Merchant SR report: one workbook, same layout for every mode (UPI, credit, debit, prepaid card, net banking).
 
-Layout follows the Motilal Oswal UPI Nov 2026 reference sheet: every table carries a
-"What it means / suggestion" column, and every mode sheet ends with the payment failure analysis
-(reason, bank message, what it means, attempts, share, whose side, suggestion).
-
-Sheets: Summary | one sheet per mode | MCC Avg SR | Notes.
-Mode sheet sections (always in this order, a section is skipped only when it does not apply):
-  Key takeaways, 1 Top-level view, 2 Daily (+ weekly) trend, 3 Flow / type split (UPI flow + UPI app,
-  or card network + domestic/international), 4 PG-wise SR, 5 Bank SR (UPI remitter bank, card issuer,
-  net banking bank), 6 Amount band SR, 7 Payment failure analysis.
+Sheets: Summary | one sheet per mode | Cards detailed failures | MCC Avg SR.
+Mode sheet: What this data says, 1 Top-level view, 1b Where the unsuccessful attempts sit, 2 Flow and app (UPI) or
+network and card origin (cards), 3 PG-wise SR, 4 Bank SR, 5 Amount band SR, 6 Payment failure analysis, 7+ trends.
+Every explanation is worked out from the uploaded rows by insights.Ctx. Never add a fixed sentence that assumes a
+direction or a cause: if the data does not show it, say so.
 SR = success / all attempts (INIT_FAILED never in the data). SR excl. user drops = success / (attempts - user drops).
 """
 from __future__ import annotations
@@ -21,6 +17,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from ..failure_reasons import IFSC_BANKS, UPI_CODES, explain, is_collect_expiry
+from ..insights import Ctx, differs, p1, plain, pp
 
 MODES = ["UPI", "Credit Card", "Debit Card", "Prepaid Card", "Net Banking"]
 MIN_N = 100          # below this many attempts a segment note says "small sample"
@@ -37,12 +34,12 @@ BIN_UNKNOWN = "Issuer not known (card BIN not in our BIN list)"
 
 
 def _is_spec(c):   # polars: rows that are not a real bank (always shown last, with a note)
-    return c.cast(pl.Utf8).str.starts_with(NOT_SENT) | (c.cast(pl.Utf8) == BIN_UNKNOWN)
+    return c.cast(pl.Utf8).str.starts_with("Bank not ") | (c.cast(pl.Utf8) == BIN_UNKNOWN)
 
 UD_LABEL = "Customer dropped (did not complete)"
 UD_TEXT = ("Customer started the payment but did not finish it. We have no information on why: the system only "
            "records that the customer did not complete.")
-UD_SUGGEST = "Cannot be explained from our data. A checkout review on the merchant side may show where customers leave."
+UD_SUGGEST = "The merchant's checkout analytics may show the step where these customers leave."
 
 
 # ------------------------------------------------------------------------------------------------ data helpers
@@ -65,18 +62,18 @@ def add_failure_labels(df: pl.DataFrame) -> pl.DataFrame:
     """Adds fail_label / fail_meaning / fail_side / fail_suggest (null for SUCCESS rows)."""
     sig_cols = ["txmsg", "pgerrorcode", "error_reason", "error_source", "cferrordescription"]
     d = df.with_columns([_col(df, c).alias(f"_{c}") for c in sig_cols] +
-                        [(pl.col("rmode") == "UPI").alias("_upi"), pl.col("txstatus").cast(pl.Utf8).alias("_st")])
-    keys = ["_upi", "_st"] + [f"_{c}" for c in sig_cols]
+                        [_col(df, "flow_seg").alias("_flow"), (pl.col("rmode") == "UPI").alias("_upi"), pl.col("txstatus").cast(pl.Utf8).alias("_st")])
+    keys = ["_upi", "_st", "_flow"] + [f"_{c}" for c in sig_cols]
     sigs = d.filter(pl.col("_st") != "SUCCESS").select(keys).unique()
     out = []
     for r in sigs.iter_rows(named=True):
-        if r["_st"] == "USER_DROPPED" and r["_upi"] and is_collect_expiry(r["_txmsg"], r["_pgerrorcode"]):
+        if r["_st"] == "USER_DROPPED" and r["_upi"] and r["_flow"] not in ("INTENT", "QR") and is_collect_expiry(r["_txmsg"], r["_pgerrorcode"]):
             lab = UPI_CODES["U69"]  # some PGs (Axis, Kotak) report an expired collect as a user drop
         elif r["_st"] == "USER_DROPPED":
             lab = (UD_LABEL, UD_TEXT, "Customer / checkout", UD_SUGGEST)
         elif r["_st"] != "FAILED" and not r["_txmsg"] and not r["_error_reason"]:
             lab = ("Pending / incomplete", "No final response was received for these attempts", "Not known yet",
-                   "We check whether these later settled as success or failure.")
+                   "These may still move to success or failure.")
         else:
             lab = explain(r["_upi"], r["_txmsg"], r["_pgerrorcode"], r["_error_reason"], r["_error_source"],
                           r["_cferrordescription"])
@@ -110,67 +107,12 @@ def _top_fail(df: pl.DataFrame, key: str) -> dict:
     return {r[key]: (r["fail_label"], r["k"] / r["tot"] if r["tot"] else 0) for r in g.iter_rows(named=True)}
 
 
+def _none(x):
+    return "Too few peers" if x is None else x
+
+
 def _pp(a, b):
     return None if a is None or b is None else (a - b) * 100
-
-
-# ------------------------------------------------------------------------------------------------ commentary
-def seg_note(kind: str, seg: str, n: int, share: float, sr, avg_sr, top: tuple | None, best_alt=None,
-             extra: str = "", ud_share: float = 0.0, sr_nd=None, avg_nd=None) -> str:
-    if n < MIN_N:
-        return f"Small sample ({n:,} attempts); read with care."
-    gap = _pp(sr, avg_sr) or 0.0
-    why = f" Main failure here: {top[0]} ({top[1]:.1%} of its attempts)." if top else ""
-    nd_gap = _pp(sr_nd, avg_nd)
-    if gap <= -GAP_PP and share >= 0.02 and nd_gap is not None and nd_gap > -2:
-        return (f"SR is {abs(gap):.1f} pp below the average, but without user drops it is {sr_nd:.1%} (in line or "
-                f"better), so the gap comes from customers leaving ({ud_share:.0%} user drops), not from declines."
-                + extra)
-    if gap <= -GAP_PP and share >= 0.02:
-        msg = f"SR is {abs(gap):.1f} pp below the average.{why}"
-        if kind == "pg" and best_alt:
-            msg += (f" {best_alt[0]} runs at {best_alt[1]:.1%} on the same mode, so routing more traffic there "
-                    "may improve SR (to be confirmed after a trial).")
-        elif kind == "pg":
-            msg += " We check this PG's failure codes and hourly trend for a PG-side issue."
-        elif kind == "bank":
-            msg += " We check this bank's daily trend and failure codes; if bank-side, we escalate with data."
-        elif kind == "flow" and "COLLECT" in seg.upper():
-            msg += " Collect needs the customer to approve in their app; more intent traffic may improve SR."
-        elif kind == "network":
-            msg += " We check the issuer split within this network."
-        elif kind == "geo" and seg in ("IPG", "INTERNATIONAL"):
-            msg += " International cards usually run lower SR (issuer and 3DS declines)."
-        elif kind == "amount":
-            msg += " Higher amounts hit bank and card limits more often."
-        return msg + extra
-    if gap >= GAP_PP:
-        return f"SR is {gap:.1f} pp above the average; this segment works well." + extra
-    return "In line with the average." + extra
-
-
-def app_note(app: str, n: int, intent_share, sr_i, sr_c, n_i, n_c, exp_rate) -> str:
-    if app in (None, "", "No app chosen"):
-        return ("Customer left before choosing an app (all user drops). We have no information on why they leave.")
-    if n < MIN_N:
-        return f"Small sample ({n:,} attempts)."
-    parts = []
-    if intent_share is not None and intent_share >= 0.8:
-        parts.append("Mostly intent" + (", and it works well" if (sr_i or 0) >= 0.85 else ""))
-    elif n_i == 0:
-        parts.append("All collect, no intent attempts")
-    elif intent_share is not None and intent_share <= 0.2:
-        parts.append(f"Almost all collect (only {n_i:,} intent attempts"
-                     + (", so the intent SR is a very small sample)" if n_i < 200 else ")"))
-    else:
-        parts.append(f"Mixed: {intent_share:.0%} intent")
-    if sr_i is not None and sr_c is not None and n_i >= 30 and n_c >= 30 and sr_i - sr_c >= 0.05:
-        parts.append(f"intent SR is {sr_i:.1%} vs {sr_c:.1%} on collect")
-    if exp_rate and exp_rate >= 0.10:
-        parts.append(f"{exp_rate:.0%} of requests expire unapproved")
-    if (1 - (intent_share or 0)) >= 0.2 and (sr_c is not None) and (sr_i is None or sr_i > sr_c or n_i < 30):
-        parts.append("more intent traffic on this app may improve SR")
-    return "; ".join(parts) + "."
 
 
 # ------------------------------------------------------------------------------------------------ sheet writer
@@ -182,11 +124,15 @@ BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
 FMT = {"int": "#,##0", "pct": "0.0%", "pp": '+0.0" pp";-0.0" pp";0.0" pp"', "money": "#,##0", "text": "@"}
 
 
+PARA_COLS = 7
+
+
 class Sheet:
     def __init__(self, wb: Workbook, title: str):
         self.ws = wb.create_sheet(title[:31])
         self.r = 1
         self.widths: dict[int, int] = {}
+        self.paras: list[tuple[int, int]] = []
 
     def title(self, text: str):
         c = self.ws.cell(self.r, 1, text)
@@ -196,6 +142,15 @@ class Sheet:
     def line(self, text: str, bold=False, italic=False):
         c = self.ws.cell(self.r, 1, text)
         c.font = Font(bold=bold, italic=italic, color="404040" if italic else None)
+        self.r += 1
+
+    def para(self, text: str, bold=False):
+        """Wrapped text across the first 8 columns (height is set in finish, when the widths are known)."""
+        c = self.ws.cell(self.r, 1, text)
+        c.font = Font(bold=bold)
+        c.alignment = Alignment(wrap_text=True, vertical="top")
+        self.ws.merge_cells(start_row=self.r, start_column=1, end_row=self.r, end_column=PARA_COLS)
+        self.paras.append((self.r, len(text)))
         self.r += 1
 
     def section(self, text: str):
@@ -235,12 +190,15 @@ class Sheet:
     def finish(self):
         for j, w in self.widths.items():
             self.ws.column_dimensions[get_column_letter(j)].width = w + 2
+        chars = sum(self.widths.get(j, 8) + 2 for j in range(1, PARA_COLS + 1))
+        for r, n in self.paras:
+            self.ws.row_dimensions[r].height = 15.5 * (n // max(int(chars * 0.95), 40) + 1)
         self.ws.sheet_view.showGridLines = False
         self.ws.freeze_panes = "A2"
 
 
 SEG_HDR = ["Attempts", "Share of attempts", "SR", "SR excl. user drops", "User drop %", "Top failure reason",
-           "What it means / suggestion"]
+           "What the data shows"]
 SEG_FMT = ["int", "pct", "pct", "pct", "pct", "text", "text"]
 
 
@@ -249,22 +207,16 @@ def _real_pg():
 
 
 def _special(v) -> bool:
-    return v is None or str(v).startswith(NOT_SENT) or v == BIN_UNKNOWN
+    return v is None or str(v).startswith("Bank not ") or v == BIN_UNKNOWN
 
 
-def _seg_rows(sub: pl.DataFrame, key: str, kind: str, avg_sr, label_fn=None, top_n=TOP_ROWS, alts=None,
+def _seg_rows(ctx: Ctx, sub: pl.DataFrame, key: str, kind: str, label_fn=None, top_n=TOP_ROWS,
               notes: bool = True, cols: str | None = None) -> list[list]:
     """cols: 'full' (top failure + note), 'top' (top failure only), 'none' (numbers only)."""
     cols = cols or ("full" if notes else "none")
     st = stats(sub, [key])
     spec = st.filter(pl.col(key).is_null() | _is_spec(pl.col(key))).sort("n", descending=True)
     st = st.filter(pl.col(key).is_not_null() & ~_is_spec(pl.col(key))).sort("n", descending=True)
-    avg_nd = stats(sub, []).row(0, named=True)["sr_nd"]
-    if kind == "bank":  # banks are compared with the SR of attempts that reached a bank
-        known = sub.filter(pl.col(key).is_not_null() & ~_is_spec(pl.col(key)))
-        if known.height:
-            k = stats(known, []).row(0, named=True)
-            avg_sr, avg_nd = k["sr"], k["sr_nd"]
     tot = int(sub.get_column("w").sum()) or 1
     tf = _top_fail(sub, key)
     rows, other = [], None
@@ -274,16 +226,10 @@ def _seg_rows(sub: pl.DataFrame, key: str, kind: str, avg_sr, label_fn=None, top
             break
         seg = r[key]
         name = label_fn(seg) if label_fn else seg
-        best = None
-        if alts is not None:
-            cands = [(a, s) for a, s, n in alts if a != seg and n >= 500 and s is not None and r["sr"] is not None
-                     and s - r["sr"] >= 0.03]
-            best = max(cands, key=lambda x: x[1]) if cands else None
         top = tf.get(r[key])
         rows.append([name, r["n"], r["n"] / tot, r["sr"], r["sr_nd"], r["ud"] / r["n"] if r["n"] else None,
                      f"{top[0]} ({top[1]:.1%})" if top else "-",
-                     seg_note(kind, str(seg), r["n"], r["n"] / tot, r["sr"], avg_sr, top, best,
-                              ud_share=r["ud"] / r["n"] if r["n"] else 0, sr_nd=r["sr_nd"], avg_nd=avg_nd)])
+                     ctx.seg_note(key, seg) if cols == "full" and key in ctx.seg else ""])
     if other is not None and other.height:
         n, s, ud = int(other["n"].sum()), int(other["s"].sum()), int(other["ud"].sum())
         segs = other.get_column(key).to_list()
@@ -303,19 +249,16 @@ def _seg_rows(sub: pl.DataFrame, key: str, kind: str, avg_sr, label_fn=None, top
         n = r["n"]
         if r[key] is None:
             name = NO_BANK if kind in ("bank", "issuer") else "Country not known" if kind == "geo" else "Not available"
-            note = ("These attempts never reached a bank (mostly customers who left before paying), so they carry "
-                    "the user drops." if kind in ("bank", "issuer") else
+            note = (f"{r['ud']:,} of these {n:,} are user drops, where no bank was recorded."
+                    if kind in ("bank", "issuer") and r["ud"] else
                     "The card's BIN (first digits) is not in our BIN list, so its country and issuing bank could not "
-                    "be looked up. Their SR is still counted in every other table." if kind == "geo" else
-                    "Value not recorded for these attempts.")
+                    "be looked up." if kind == "geo" else "Value not recorded for these attempts.")
         elif r[key] == BIN_UNKNOWN:
             name = BIN_UNKNOWN
-            note = ("The card's BIN (first digits) is not in our BIN list, so its issuing bank could not be looked up. "
-                    "Their SR is still counted in every other table.")
+            note = ("The card's BIN (first digits) is not in our BIN list, so its issuing bank could not be looked up.")
         else:
             name = str(r[key])
-            note = ("This PG does not send the customer's bank to us, so these payments cannot be split by bank. "
-                    "Their SR is still counted in every other table.")
+            note = ("This PG does not send the customer's bank to us, so these payments cannot be split by bank.")
         top = tf.get(r[key])
         rows.append([name, n, n / tot, r["sr"], r["sr_nd"], r["ud"] / n if n else None,
                      f"{top[0]} ({top[1]:.1%})" if top and r[key] is not None else "-", note])
@@ -326,69 +269,49 @@ def _seg_rows(sub: pl.DataFrame, key: str, kind: str, avg_sr, label_fn=None, top
     return rows
 
 
-def _seg_table(sh: Sheet, title: str, first_col: str, sub: pl.DataFrame, key: str, kind: str, avg_sr,
+def _seg_table(sh: Sheet, ctx: Ctx, title: str, first_col: str, sub: pl.DataFrame, key: str, kind: str,
                notes: bool = True, cols: str | None = None, **kw):
     if key not in sub.columns or sub.get_column(key).drop_nulls().is_empty():
         return False
     sh.section(title)
     cols = cols or ("full" if notes else "none")
     k = {"full": 7, "top": 6, "none": 5}[cols]
-    sh.table([first_col] + SEG_HDR[:k], _seg_rows(sub, key, kind, avg_sr, cols=cols, **kw), ["text"] + SEG_FMT[:k])
+    sh.table([first_col] + SEG_HDR[:k], _seg_rows(ctx, sub, key, kind, cols=cols, **kw), ["text"] + SEG_FMT[:k])
     return True
 
 
 # ------------------------------------------------------------------------------------------------ mode sheet
-def _mode_sheet(wb, mode: str, d: pl.DataFrame, mcc_sr, hide_pg: bool, period: str, who: str) -> dict:
+def _mode_sheet(wb, mode: str, d: pl.DataFrame, ctx: Ctx, hide_pg: bool, period: str, who: str) -> dict:
     sh = Sheet(wb, mode)
+    mcc_sr, story = ctx.psr, ctx.story()
     tot = stats(d, []).row(0, named=True)
     sr, sr_nd = tot["sr"], tot["sr_nd"]
     sh.title(f"{who} - {mode} performance, {period}")
 
-    # ---- key takeaways
-    take = [f"SR is {sr:.1%} on {tot['n']:,} attempts (excluding user drops: {sr_nd:.1%})."
-            if sr is not None else "No attempts."]
-    if mcc_sr is not None:
-        gap = _pp(sr, mcc_sr)
-        take.append(f"MCC peers average {mcc_sr:.1%} on the same mode and dates, so this merchant is "
-                    f"{abs(gap):.1f} pp {'below' if gap < 0 else 'above'} the MCC average.")
     fl = (d.filter(pl.col("fail_label").is_not_null()).group_by("fail_label").agg(pl.col("w").sum().alias("k"))
           .sort("k", descending=True).head(3))
-    if fl.height:
-        take.append("Largest non-success buckets: " + ", ".join(
-            f"{r['fail_label']} ({r['k'] / tot['n']:.1%} of attempts)" for r in fl.iter_rows(named=True)) + ".")
-    # biggest lost-success segment across bank / PG / flow
-    worst = None
-    for key, nm in [("pg", "PG"), ("bank_seg", "bank"), ("flow_seg", "flow"), ("cardtype", "network")]:
-        if key not in d.columns or (key == "pg" and hide_pg):
-            continue
-        for r in stats(d, [key]).iter_rows(named=True):
-            if _special(r[key]) or r["sr"] is None or r["n"] < MIN_N:
-                continue
-            lost = r["n"] * (sr - r["sr"])
-            if lost > 0 and (worst is None or lost > worst[0]):
-                worst = (lost, nm, r[key], r["sr"], r["n"])
-    if worst and worst[0] >= max(50, 0.005 * tot["n"]):
-        take.append(f"The {worst[1]} that pulls SR down most is {worst[2]}: {worst[3]:.1%} SR on {worst[4]:,} "
-                    f"attempts (about {int(worst[0]):,} fewer successes than at the mode average).")
-    sh.section("Key takeaways")
-    for t in take:
-        sh.line("• " + t)
+    sh.section("What this data says")
+    for t in story:
+        sh.para("• " + t)
 
     # ---- 1 top-level view
     sh.section("1. Top-level view")
     hdr = ["Attempts", "Success", "User drops", "Failed", "Pending / other", "SR", "SR excl. user drops",
-           "MCC avg SR", "Gap vs MCC", "Success value (Rs)"]
+           "MCC avg SR", "Gap vs MCC avg", "MCC middle merchant SR", "Success value (Rs)"]
     sh.table(hdr, [[tot["n"], tot["s"], tot["ud"], tot["f"], tot["n"] - tot["s"] - tot["ud"] - tot["f"], sr, sr_nd,
-                    mcc_sr, _pp(sr, mcc_sr), tot["gmv"]]],
-             ["int", "int", "int", "int", "int", "pct", "pct", "pct", "pp", "money"])
+                    mcc_sr, _pp(sr, mcc_sr), _none(ctx.mid_sr), tot["gmv"]]],
+             ["int", "int", "int", "int", "int", "pct", "pct", "pct", "pp", "pct", "money"])
 
-    # ---- 3 flow / type split
+    _lost_table(sh, d, ctx)
+
+    # ---- 2 flow / type split
     if mode == "UPI":
-        _upi_flow(sh, d, sr)
-        _upi_apps(sh, d)
+        _upi_flow(sh, d, ctx)
+        _upi_apps(sh, d, ctx)
     elif "Card" in mode:
-        _seg_table(sh, "2. Card network (scheme)", "Network", d, "cardtype", "network", sr, cols="top")
-        _seg_table(sh, "2b. Domestic vs international cards", "Card origin", d, "card_category", "geo", sr)
+        _seg_table(sh, ctx, "2. Card network (scheme)", "Network", d, "cardtype", "network", cols="top")
+        _read(sh, ctx.reading("cardtype"))
+        _seg_table(sh, ctx, "2b. Domestic vs international cards", "Card origin", d, "card_category", "geo")
     else:
         sh.section("2. Flow / type split")
         sh.line("Not applicable for net banking: the bank view in section 4 is the main split.", italic=True)
@@ -396,41 +319,35 @@ def _mode_sheet(wb, mode: str, d: pl.DataFrame, mcc_sr, hide_pg: bool, period: s
     # ---- 4 PG
     if not hide_pg and "pg" in d.columns:
         dp = d.filter(_real_pg()) if "Card" in mode else d   # cards: leave out attempts with no PG (N/A)
-        alts = [(r["pg"], r["sr"], r["n"]) for r in stats(dp, ["pg"]).iter_rows(named=True)]
-        _seg_table(sh, "3. PG-wise SR", "Payment gateway (PG)", dp, "pg", "pg", sr, alts=alts, notes=False)
+        _seg_table(sh, ctx, "3. PG-wise SR", "Payment gateway (PG)", dp, "pg", "pg", notes=False)
+        _read(sh, ctx.pg_reading())
 
     # ---- 5 bank
     if mode == "UPI":
-        _remitter_banks(sh, d, sr)
+        _remitter_banks(sh, d, ctx)
     elif "Card" in mode:
-        _seg_table(sh, "4. Issuing bank SR", "Issuing bank", d, "bank_seg", "issuer", sr, cols="top")
+        _seg_table(sh, ctx, "4. Issuing bank SR", "Issuing bank", d, "bank_seg", "issuer", cols="top")
+        _read(sh, ctx.reading("bank_seg"))
     else:
-        _seg_table(sh, "4. Bank SR", "Bank", d, "bank_seg", "bank", sr)
+        _seg_table(sh, ctx, "4. Bank SR", "Bank", d, "bank_seg", "bank")
 
     # ---- 6 amount
     order = {"0-1k": 0, "1k-10k": 1, "10k-50k": 2, "50k-1L": 3, "1L-2L": 4, ">2L": 5}
     if "amount_category" in d.columns:
         sh.section("5. Amount band SR")
-        rows = _seg_rows(d, "amount_category", "amount", sr, top_n=10, notes=False)
+        rows = _seg_rows(ctx, d, "amount_category", "amount", top_n=10, notes=False)
         rows.sort(key=lambda x: order.get(str(x[0]), 9))
         sh.table(["Amount (Rs)"] + SEG_HDR[:5], rows, ["text"] + SEG_FMT[:5])
+        _read(sh, ctx.reading("amount_category"))
 
     # ---- 7 failures
-    _failure_table(sh, d, tot["n"], tot["s"], card=("Card" in mode))
+    _failure_table(sh, d, tot["n"], tot["s"], ctx, card=("Card" in mode))
     # ---- 7 trend (at the end)
     sh.section("7. Daily trend")
     day = stats(d, ["Day"]).sort("Day")
-    avg_day = day.get_column("n").mean() or 0
-    tfd = _top_fail(d, "Day")
     rows = []
     for r in day.iter_rows(named=True):
-        note = ""
-        if r["sr"] is not None and sr is not None and r["n"] >= 0.3 * avg_day and _pp(r["sr"], sr) <= -GAP_PP:
-            top = tfd.get(r["Day"])
-            note = f"SR {abs(_pp(r['sr'], sr)):.1f} pp below the period average" + (
-                f"; top failure {top[0]} ({top[1]:.1%})" if top else "")
-        elif r["n"] < 0.3 * avg_day:
-            note = "Low volume day"
+        note = ctx.day_note(r["Day"])
         rows.append([r["Day"].strftime("%d %b %Y (%a)"), r["n"], r["sr"], r["sr_nd"],
                      r["ud"] / r["n"] if r["n"] else None, r["f"] / r["n"] if r["n"] else None, note])
     sh.table(["Date", "Attempts", "SR", "SR excl. user drops", "User drop %", "Failed %", "Note"], rows,
@@ -451,25 +368,55 @@ def _mode_sheet(wb, mode: str, d: pl.DataFrame, mcc_sr, hide_pg: bool, period: s
                 "(link = intent, qrcode = QR, blank = collect).", italic=True)
     sh.finish()
     return {"mode": mode, "n": tot["n"], "s": tot["s"], "ud": tot["ud"], "f": tot["f"], "sr": sr, "sr_nd": sr_nd,
-            "mcc_sr": mcc_sr, "top": fl.row(0, named=True)["fail_label"] if fl.height else None}
+            "mcc_sr": mcc_sr, "mid_sr": ctx.mid_sr, "story": story, "top": fl.row(0, named=True)["fail_label"] if fl.height else None}
 
 
-def _remitter_banks(sh: Sheet, d: pl.DataFrame, sr):
-    if not _seg_table(sh, "4. Remitter bank SR (customer's bank)", "Remitter bank", d, "bank_seg", "bank", sr):
+def _read(sh: Sheet, lines: list[str]):
+    for t in lines:
+        sh.para("→ " + t)
+
+
+def _lost_table(sh: Sheet, d: pl.DataFrame, ctx: Ctx):
+    """Every unsuccessful attempt by who it sits with, so the rows add up to 100% minus SR."""
+    f = d.filter(pl.col("fail_label").is_not_null())
+    if not f.height:
+        return
+    sh.section("1b. Where the unsuccessful attempts sit")
+    side = pl.when(pl.col("fail_label") == UD_LABEL).then(pl.lit("User drops (left incomplete)")).otherwise(pl.col("fail_side"))
+    g = f.group_by(side.alias("side"), "fail_label").agg(pl.col("w").sum().alias("k")).sort("k", descending=True)
+    rows = []
+    for sd in g.group_by("side").agg(pl.col("k").sum()).sort("k", descending=True).iter_rows(named=True):
+        labs = g.filter(pl.col("side") == sd["side"])
+        txt = ", ".join(f"{r['fail_label']} ({r['k']:,})" for r in labs.head(4).iter_rows(named=True))
+        if labs.height > 4:
+            txt += f" and {labs.height - 4} smaller reasons, all in section 6 ({int(labs['k'][4:].sum()):,})"
+        rows.append([sd["side"], sd["k"], sd["k"] / ctx.n, txt])
+    tot = sum(r[1] for r in rows)
+    rows.append(["All unsuccessful", tot, tot / ctx.n, ""])
+    sh.table(["Where it is lost", "Attempts", "% of all attempts", "Reasons"], rows, ["text", "int", "pct", "text"])
+    exp = ctx.ud - ctx.fail.get(UD_LABEL, 0)
+    if exp:
+        _read(sh, [f"{ctx.ud:,} attempts have the status user drop. {exp:,} of them are collect requests that expired (some PGs "
+                   "record these as a drop), so they are counted under Customer here."])
+
+
+def _remitter_banks(sh: Sheet, d: pl.DataFrame, ctx: Ctx):
+    if not _seg_table(sh, ctx, "4. Remitter bank SR (customer's bank)", "Remitter bank", d, "bank_seg", "bank"):
         return
     reached = d.filter(pl.col("txstatus").cast(pl.Utf8).is_in(["SUCCESS", "FAILED"]))
     tot = int(reached.get_column("w").sum()) or 1
     miss = (reached.filter(pl.col("bank_seg").cast(pl.Utf8).str.starts_with(NOT_SENT)).group_by("pg")
             .agg(pl.col("w").sum().alias("k")).sort("k", descending=True))
     known = tot - int(miss.get_column("k").sum()) if miss.height else tot
-    msg = f"The customer's bank is known for {known / tot:.1%} of payments that reached a bank."
-    if miss.height:
+    msg = (f"The customer's bank is known for {known / tot:.1%} of payments that succeeded or failed. User drops have no bank recorded, "
+           "so SR by bank is higher than the overall UPI SR.")
+    if miss.height and not ctx.hide_pg:
         msg += (" It is missing only because these PGs do not send it to us: " +
                 ", ".join(f"{r['pg']} ({r['k']:,} payments)" for r in miss.iter_rows(named=True)) + ".")
     sh.line(msg, italic=True)
 
 
-def _upi_flow(sh: Sheet, d: pl.DataFrame, sr):
+def _upi_flow(sh: Sheet, d: pl.DataFrame, ctx: Ctx):
     if "flow_seg" not in d.columns:
         return
     sh.section("2. UPI flow overall (intent, QR, collect)")
@@ -478,29 +425,21 @@ def _upi_flow(sh: Sheet, d: pl.DataFrame, sr):
     exp = (d.filter(pl.col("fail_label") == "Collect request expired").group_by("flow_seg")
            .agg(pl.col("w").sum().alias("e")))
     exp = {r["flow_seg"]: r["e"] for r in exp.iter_rows(named=True)}
-    tf = _top_fail(d, "flow_seg")
     rows = []
     for r in st.iter_rows(named=True):
         f = r["flow_seg"] or "Not available"
-        top = tf.get(r["flow_seg"])
-        note = seg_note("flow", f, r["n"], r["n"] / tot, r["sr"], sr, top)
-        if f == "INTENT" and r["ud"] / max(r["n"], 1) >= 0.05:
-            note += (f" Intent SR includes {r['ud']:,} user drops (customers who left before or after choosing an "
-                     f"app); excluding them intent SR is {r['sr_nd']:.1%}.")
+        note = ctx.seg_note("flow_seg", r["flow_seg"])
         rows.append([FLOW_NAMES.get(f, f.title()), r["n"], r["n"] / tot, r["sr"], r["sr_nd"], r["ud"] / r["n"] if r["n"] else None,
                      exp.get(r["flow_seg"], 0) / r["n"] if r["n"] else None, note])
     sh.table(["UPI flow", "Attempts", "Share of attempts", "SR", "SR excl. user drops", "User drop %",
-              "Collect expired %", "What it means / suggestion"], rows,
+              "Collect expired %", "What the data shows"], rows,
              ["text", "int", "pct", "pct", "pct", "pct", "pct", "text"])
 
 
-def _upi_apps(sh: Sheet, d: pl.DataFrame):
-    if "psp_app" not in d.columns:
+def _upi_apps(sh: Sheet, a: pl.DataFrame, ctx: Ctx):
+    if "app" not in ctx.seg:
         return
     sh.section("2b. Which UPI app do customers use, and how do they pay?")
-    raw = pl.col("upi_app").cast(pl.Utf8) if "upi_app" in d.columns else pl.col("psp_app").cast(pl.Utf8)
-    a = d.with_columns(pl.coalesce([raw.str.to_uppercase().replace(APP_NAMES), pl.col("psp_app").cast(pl.Utf8)])
-                       .fill_null("No app chosen").alias("app"))
     tot = int(a.get_column("w").sum()) or 1
     by = stats(a, ["app"]).sort("n", descending=True)
     fl = stats(a, ["app", "flow_seg"]) if "flow_seg" in a.columns else None
@@ -528,7 +467,7 @@ def _upi_apps(sh: Sheet, d: pl.DataFrame):
         sr_i, sr_c = (si / ni if ni else None), (sc / nc if nc else None)
         ish = ni / n if n else None
         out = [name, n, n / tot, s / n if n else None, ish, nc / n if n else None, sr_i, sr_c,
-               e / n if n else None, note or app_note(name, n, ish, sr_i, sr_c, ni, nc, e / n if n else 0)]
+               e / n if n else None, note if note is not None else ctx.app_note(app_keys[0])]
         if has_qr:
             out.insert(6, nq / n if n else None)          # QR share after collect share
             out.insert(9, sq / nq if nq else None)        # SR on QR after SR on collect
@@ -537,27 +476,28 @@ def _upi_apps(sh: Sheet, d: pl.DataFrame):
     apps = by.get_column("app").to_list()
     big = [x for x in apps if by.filter(pl.col("app") == x)["n"][0] / tot >= 0.01][:10]
     small = [x for x in apps if x not in big]
-    rows = [row("All UPI", apps, "Overall UPI. Collect SR is usually lower because the customer must approve the "
-                                 "request in time.")]
+    rows = [row("All UPI", apps, "")]
     rows += [row(x, [x]) for x in big]
     if small:
         rows.append(row(f"Other small apps ({len(small)})", small, "Includes: " + ", ".join(small) + "."))
     hdr = ["UPI app", "Attempts", "Share of all attempts", "SR", "Intent share", "Collect share", "SR on intent",
-           "SR on collect", "Collect expired (% of app attempts)", "What it means / suggestion"]
+           "SR on collect", "Collect expired (% of app attempts)", "What the data shows"]
     fm = ["text", "int", "pct", "pct", "pct", "pct", "pct", "pct", "pct", "text"]
     if has_qr:
         hdr = hdr[:6] + ["QR share"] + hdr[6:8] + ["SR on QR"] + hdr[8:]
         fm = fm[:6] + ["pct"] + fm[6:8] + ["pct"] + fm[8:]
     sh.table(hdr, rows, fm, total_first=True)
+    sh.line("The app name is recorded only when the app sends a response, so user drops on intent and QR have no app and SR by "
+            "app is higher than the overall UPI SR.", italic=True)
     sh.line("Intent = customer pays by tapping the app button and the app opens directly. "
             + ("QR = customer scans a QR code. " if has_qr else "")
             + "Collect = a payment request is sent to the customer's UPI app and they must approve it.", italic=True)
 
 
-def _failure_table(sh: Sheet, d: pl.DataFrame, n_all: int, n_succ: int, card: bool = False):
+def _failure_table(sh: Sheet, d: pl.DataFrame, n_all: int, n_succ: int, ctx: Ctx, card: bool = False):
     sh.section("6. Payment failure analysis" + (" (grouped by reason)" if card else ""))
     f = d.filter(pl.col("fail_label").is_not_null())
-    rows = [["Success", "-", "Payment completed", n_succ, n_succ / n_all if n_all else None, "-", "-"]]
+    rows = [["Success", "-", "Payment completed", n_succ, n_succ / n_all if n_all else None, "-", "-", "-"]]
     if f.height:
         g = (f.group_by(["fail_label", "fail_meaning", "fail_side", "fail_suggest"])
              .agg(pl.col("w").sum().alias("k")).sort("k", descending=True))
@@ -593,7 +533,8 @@ def _failure_table(sh: Sheet, d: pl.DataFrame, n_all: int, n_succ: int, card: bo
             shown += 1
             msg = msg_cell(top_msg.get(r["fail_label"], [("-", 0)]))
             rows.append([r["fail_label"], msg, r["fail_meaning"], r["k"], r["k"] / n_all, r["fail_side"],
-                         r["fail_suggest"]])
+                         ctx.fail_note(r["fail_label"]),
+                         ctx.fail_suggest(r["fail_label"], r["fail_side"], r["fail_suggest"])])
         rest = n_all - sum(x[3] for x in rows)
         if rest > 0:
             parts = {}
@@ -602,10 +543,12 @@ def _failure_table(sh: Sheet, d: pl.DataFrame, n_all: int, n_succ: int, card: bo
             rows.append(["Other reasons", "\n".join(f"{lab} ({k:,})" for lab, k in
                                                    sorted(parts.items(), key=lambda x: -x[1])) or "-",
                          "Smaller failure reasons combined (listed with their attempts)", rest, rest / n_all, "Mixed",
-                         "Many small reasons; none is large on its own."])
+                         f"None of these is above {max(max(parts.values()) / n_all, 0.001):.1%} of attempts." if parts else "", "-"])
     sh.table(["Reason", "Error code / bank message (TXMSG)", "What it means", "Attempts", "% of all attempts",
-              "Whose side", "Suggestion"], rows, ["text", "text", "text", "int", "pct", "text", "text"],
+              "Whose side", "What the data shows", "Suggestion"], rows,
+             ["text", "text", "text", "int", "pct", "text", "text", "text"],
              total_first=False)
+    _read(sh, [t for t in [ctx.generic_line()] if t])
 
 
 # ------------------------------------------------------------------------------------------------ cards detail sheet
@@ -671,7 +614,7 @@ def _cards_detail_sheet(wb, d: pl.DataFrame, hide_pg: bool, period: str):
 
 
 # ------------------------------------------------------------------------------------------------ MCC sheet
-def _mcc_sheet(wb, d: pl.DataFrame, peers: pl.DataFrame | None, mcc: str, hide_pg: bool, period: str):
+def _mcc_sheet(wb, d: pl.DataFrame, peers: pl.DataFrame | None, mcc: str, hide_pg: bool, period: str, ctxs: dict):
     sh = Sheet(wb, "MCC Avg SR")
     sh.title(f"MCC average SR comparison (MCC {mcc or 'unknown'}), {period}")
     if peers is None or peers.is_empty():
@@ -682,8 +625,13 @@ def _mcc_sheet(wb, d: pl.DataFrame, peers: pl.DataFrame | None, mcc: str, hide_p
     sh.line("MCC peers = all other merchants with the same MCC, same dates and modes (the merchant itself is "
             "excluded). Gap = merchant SR minus MCC SR, in percentage points (pp).", italic=True)
     hdr_cmp = ["Merchant attempts", "Merchant SR", "Merchant SR excl. user drops", "MCC peer attempts",
-               "MCC avg SR", "MCC SR excl. user drops", "Gap vs MCC", "What it means / suggestion"]
+               "MCC avg SR", "MCC SR excl. user drops", "Gap vs MCC", "What the data shows"]
     fm = ["int", "pct", "pct", "int", "pct", "pct", "pp", "text"]
+
+    def _intl(x, r):
+        k = "pg" if "pg" in r else "cardtype"
+        x = x.filter((pl.col("rmode") == r["rmode"]) & (pl.col(k).cast(pl.Utf8) == str(r[k])))
+        return int(x.filter(pl.col("card_category") == "INTERNATIONAL")["w"].sum()) / max(int(x["w"].sum()), 1)
 
     def cmp_rows(keys, label_fn, kind):
         m, p = stats(d, keys), stats(peers, keys).rename({c: f"p_{c}" for c in ["n", "s", "ud", "f", "p", "gmv",
@@ -692,23 +640,27 @@ def _mcc_sheet(wb, d: pl.DataFrame, peers: pl.DataFrame | None, mcc: str, hide_p
         rows = []
         for r in j.iter_rows(named=True):
             gap = _pp(r["sr"], r["p_sr"])
-            if r["p_n"] is None or r["p_n"] < MIN_N:
-                note = "Too few MCC peer attempts to compare."
+            tot_n = ctxs[r["rmode"]].n if r.get("rmode") in ctxs else sum(c.n for m_, c in ctxs.items() if m_ == "UPI")
+            if r["p_n"] is None or r["p_n"] < 200:
+                note = "Too few peer payments to compare."
             elif r["n"] < MIN_N:
-                note = f"Small merchant sample ({r['n']:,} attempts)."
-            elif gap <= -GAP_PP:
-                nd_gap = _pp(r["sr_nd"], r["p_sr_nd"])
-                note = f"{abs(gap):.1f} pp below MCC peers."
-                if nd_gap is not None and nd_gap > -2:
-                    note += " The gap mostly closes without user drops, so it comes from customers leaving, not declines."
-                elif kind == "pg":
-                    note += " Same PG as peers, so the gap is merchant-specific: we check its failure mix on this PG."
-                else:
-                    note += " See the mode sheet for the failure reasons behind it."
-            elif gap >= GAP_PP:
-                note = f"{gap:.1f} pp above MCC peers."
+                note = f"Only {r['n']:,} merchant attempts, too few to compare."
+            elif not differs(r["s"], r["n"], r["p_s"], r["p_n"]):
+                note = "No real difference from peers."
+            elif kind == "mode" and r["rmode"] in ctxs:
+                note = " ".join(ctxs[r["rmode"]].gap_story()[1:]) or f"{pp(gap / 100)} {'below' if gap < 0 else 'above'} peers."
             else:
-                note = "In line with MCC peers."
+                nd = _pp(r["sr_nd"], r["p_sr_nd"])
+                eff = r["n"] / tot_n * abs(gap) / 100 if tot_n else 0
+                note = f"{pp(gap / 100)} {'below' if gap < 0 else 'above'} peers."
+                fa, fb = (_intl(x, r) for x in (d, peers)) if kind in ("pg", "network") and "Card" in r["rmode"] else (0, 0)
+                if abs(fa - fb) >= 0.15:     # different card origin, so the two SRs are not like for like
+                    note += f" Card origin differs: {fa:.0%} of attempts here are international cards, {fb:.0%} at peers."
+                elif gap < 0 and nd is not None and nd > -2:
+                    note += (f" Without user drops it is {p1(r['sr_nd'])} against {p1(r['p_sr_nd'])}, so the gap is customers "
+                             f"leaving ({p1(r['ud'] / r['n'])} here, {p1(r['p_ud'] / r['p_n'])} at peers).")
+                elif gap < 0 and eff >= 0.005:
+                    note += f" Matching peers here would add about {pp(eff)} to the overall {r.get('rmode', 'UPI')} SR."
             rows.append([label_fn(r)] + [r["n"], r["sr"], r["sr_nd"], r["p_n"], r["p_sr"], r["p_sr_nd"], gap, note])
         return rows
 
@@ -718,12 +670,13 @@ def _mcc_sheet(wb, d: pl.DataFrame, peers: pl.DataFrame | None, mcc: str, hide_p
     res = {r[0]: r[5] for r in rows}
     if not hide_pg:
         sh.section("2. By mode and PG (same PG, apples to apples)")
-        sh.table(["Mode / PG"] + hdr_cmp, cmp_rows(["rmode", "pg"], lambda r: f"{r['rmode']} / {r['pg']}", "pg"),
-                 ["text"] + fm)
+        sh.table(["Mode / PG"] + hdr_cmp,
+                 [r for r in cmp_rows(["rmode", "pg"], lambda r: f"{r['rmode']} / {str(r['pg'] or 'N/A').upper()}", "pg")
+                  if not r[0].endswith("/ N/A")], ["text"] + fm)
     if "flow_seg" in d.columns and d.filter(pl.col("rmode") == "UPI").height:
         sh.section("3. UPI flow (intent vs collect)")
         sh.table(["UPI flow"] + hdr_cmp, [r for r in cmp_rows(["flow_seg"], lambda r: FLOW_NAMES.get(str(r["flow_seg"]), str(r["flow_seg"]).title()),
-                                                              "flow") if r[0] != "None"], ["text"] + fm)
+                                                              "flow_seg") if r[0] != "None"], ["text"] + fm)
     cards = d.filter(pl.col("rmode").str.contains("Card"))
     if cards.height:
         sh.section("4. Cards by network")
@@ -742,13 +695,13 @@ def _mcc_sheet(wb, d: pl.DataFrame, peers: pl.DataFrame | None, mcc: str, hide_p
 
 
 # ------------------------------------------------------------------------------------------------ entry point
-def _prep(df: pl.DataFrame) -> pl.DataFrame:
+def _prep(df: pl.DataFrame, hide_pg: bool = False) -> pl.DataFrame:
     d = df.with_columns(report_mode_expr().alias("rmode"))
     # one bank column per mode: UPI -> remitter bank (IFSC code -> name), cards / NB -> bankname
     rb = _col(d, "remitter_bank").replace(IFSC_BANKS) if "remitter_bank" in d.columns else pl.lit(None, pl.Utf8)
     reached = pl.col("txstatus").cast(pl.Utf8).is_in(["SUCCESS", "FAILED"])
     upi_bank = (pl.when(rb.is_not_null()).then(rb)
-                .when(reached).then(pl.lit(NOT_SENT) + _col(d, "pg").str.to_uppercase())
+                .when(reached).then(pl.lit("Bank not available") if hide_pg else pl.lit(NOT_SENT) + _col(d, "pg").str.to_uppercase())
                 .otherwise(None))
     d = d.with_columns(
         pl.when(pl.col("rmode") == "UPI").then(upi_bank if "remitter_bank" in d.columns else rb)
@@ -760,12 +713,25 @@ def _prep(df: pl.DataFrame) -> pl.DataFrame:
         _col(d, "cardtype").alias("cardtype"), _col(d, "pg").alias("pg"),
         _col(d, "amount_category").alias("amount_category"),
         _col(d, "card_category").replace({"IPG": "INTERNATIONAL", "UNKNOWN": None}).alias("card_category"))
+    app = _col(d, "upi_app").str.to_uppercase().replace(APP_NAMES)
+    d = d.with_columns(pl.when(pl.col("rmode") == "UPI").then(
+        pl.coalesce([app, _col(d, "psp_app")]).fill_null("App not recorded")).otherwise(None).alias("app"))
     return d
 
 
 def build_merchant_report(df: pl.DataFrame, peers: pl.DataFrame | None = None, mcc: str = "",
-                          hide_pg: bool = False, merchant_name: str = "") -> bytes:
-    d = add_failure_labels(_prep(df))
+                          hide_pg: bool = False, merchant_name: str = "", extra: dict | None = None) -> bytes:
+    """extra: MCC peer summaries from question 23625 (dq.peer_extra: failure messages, issuer, amount band)."""
+    d = add_failure_labels(_prep(df, hide_pg))
+    pm = {"UPI": "UPI", "CREDIT_CARD": "Credit Card", "DEBIT_CARD": "Debit Card", "PREPAID_CARD": "Prepaid Card",
+          "NET_BANKING": "Net Banking"}
+    others: dict = {}
+    extra = dict(extra or {})
+    for m, n, x in extra.pop("mid", []):
+        others.setdefault(pm.get(m), []).append((n, x))
+    extra = {k: _prep(v, hide_pg) for k, v in (extra or {}).items() if v is not None and not v.is_empty()}
+    if "fail" in extra:
+        extra["fail"] = add_failure_labels(extra["fail"])
     p = _prep(peers) if peers is not None and not peers.is_empty() else None
     mids = sorted({str(x) for x in d.get_column("merchantid").cast(pl.Utf8).unique().to_list()})
     who = (merchant_name + " " if merchant_name else "") + f"(MID {', '.join(mids[:5])}{'…' if len(mids) > 5 else ''})"
@@ -775,15 +741,12 @@ def build_merchant_report(df: pl.DataFrame, peers: pl.DataFrame | None = None, m
     wb = Workbook()
     wb.remove(wb.active)
     summ = Sheet(wb, "Summary")
-    mcc_sr = {}
-    if p is not None:
-        ps = stats(p, ["rmode"])
-        mcc_sr = {r["rmode"]: r["sr"] for r in ps.iter_rows(named=True) if r["n"] >= MIN_N}
     present = [m for m in MODES if d.filter(pl.col("rmode") == m).height]
-    results = [_mode_sheet(wb, m, d.filter(pl.col("rmode") == m), mcc_sr.get(m), hide_pg, period, who)
-               for m in present]
+    by_mode = lambda x, m: None if x is None else x.filter(pl.col("rmode") == m)   # noqa: E731
+    ctxs = {m: Ctx(m, by_mode(d, m), by_mode(p, m), {**{k: by_mode(v, m) for k, v in extra.items()}, "mid": others.get(m, [])}, hide_pg, mcc) for m in present}
+    results = [_mode_sheet(wb, m, by_mode(d, m), ctxs[m], hide_pg, period, who) for m in present]
     _cards_detail_sheet(wb, d, hide_pg, period)
-    _mcc_sheet(wb, d, p, mcc, hide_pg, period)
+    _mcc_sheet(wb, d, p, mcc, hide_pg, period, ctxs)
 
     # ---- summary (written last, moved first)
     summ.title(f"{who} - SR report, {period}")
@@ -793,19 +756,16 @@ def build_merchant_report(df: pl.DataFrame, peers: pl.DataFrame | None = None, m
     rows = []
     for r in results:
         gap = _pp(r["sr"], r["mcc_sr"])
-        if r["mcc_sr"] is None:
-            note = "No MCC benchmark for this mode."
-        elif gap <= -GAP_PP:
-            note = f"{abs(gap):.1f} pp below MCC peers. Main non-success bucket: {r['top']}. See the {r['mode']} sheet."
-        elif gap >= GAP_PP:
-            note = f"{gap:.1f} pp above MCC peers."
-        else:
-            note = "In line with MCC peers."
-        rows.append([r["mode"], r["n"], r["n"] / tot_n, r["sr"], r["sr_nd"], r["s"], r["ud"], r["f"], r["mcc_sr"],
-                     gap, note])
+        rows.append([r["mode"], r["n"], r["n"] / tot_n, r["sr"], r["sr_nd"], r["s"], r["ud"], r["f"], _none(r["mcc_sr"]), gap,
+                     _none(r["mid_sr"])])
     summ.table(["Mode", "Attempts", "Share of attempts", "SR", "SR excl. user drops", "Success", "User drops",
-                "Failed", "MCC avg SR", "Gap vs MCC", "What it means / suggestion"], rows,
-               ["text", "int", "pct", "pct", "pct", "int", "int", "int", "pct", "pp", "text"])
+                "Failed", "MCC avg SR", "Gap vs MCC avg", "MCC middle merchant SR"], rows,
+               ["text", "int", "pct", "pct", "pct", "int", "int", "int", "pct", "pp", "pct"])
+    summ.section("What the data says, mode by mode")
+    for r in sorted(results, key=lambda x: -x["n"]):     # largest mode first
+        summ.para(f"{r['mode']} ({'under 1%' if r['n'] / tot_n < 0.01 else format(r['n'] / tot_n, '.0%')} of attempts)", bold=True)
+        for t in r["story"]:
+            summ.para("• " + t)
     other = d.filter(~pl.col("rmode").is_in(MODES))
     if other.height:
         o = stats(other, ["rmode"]).sort("n", descending=True)
@@ -813,13 +773,14 @@ def build_merchant_report(df: pl.DataFrame, peers: pl.DataFrame | None = None, m
         summ.line("Not in this report: " + ", ".join(f"{r['rmode']} ({r['n']:,} attempts, SR {r['sr']:.1%})"
                                                      for r in o.iter_rows(named=True)), italic=True)
     summ.section("How to read this report")
-    for t in ["Each mode has its own sheet with the same sections: key takeaways, top-level view, "
+    for t in ["Each mode has its own sheet with the same sections: what the data says, top-level view, "
               "flow / type split, PG-wise SR, bank SR, amount bands, the payment failure analysis, and the daily and "
               "weekly trend at the end. Card failure messages by PG are in the 'Cards detailed failures' sheet.",
               "SR = successful payments / all attempts. SR excl. user drops = success / (attempts - user drops).",
-              "MCC avg SR = SR of all other merchants with the same MCC on the same mode and dates (MCC Avg SR sheet).",
+              "MCC avg SR = SR of all other merchants with the same MCC on the same mode and dates (MCC Avg SR sheet). Large "
+              "merchants weigh more in it. MCC middle merchant SR = half of the peers (200+ attempts) are above it, half below.",
               "Suggestions are indicative: 'may improve SR' means it should be confirmed with a trial or more data."]:
-        summ.line("• " + t)
+        summ.para("• " + t)
     summ.finish()
     wb.move_sheet("Summary", offset=-len(wb.sheetnames) + 1)
     buf = io.BytesIO()

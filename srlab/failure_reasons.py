@@ -15,15 +15,15 @@ import re
 CUST, BANK, PSP, PG, MERCH, TECH = ("Customer", "Customer's bank", "UPI app (PSP)", "Payment gateway",
                                     "Merchant setup / compliance", "Bank or network (technical)")
 
-S_CUST = "Customer-side decline. Nothing to fix on our side; the customer can retry."
-S_BANK = ("Declined by the customer's bank. If one bank shows much more of this than others, "
-          "we check that bank's trend and escalate with data.")
-S_TECH = ("Technical decline, usually temporary; a retry often works. If it is concentrated on one PG or bank, "
-          "routing to the better-performing PG may improve SR (to be confirmed after a trial).")
-S_PG = "Gateway-side failure. We check it with the PG using the error code and sample transactions."
-S_MERCH = ("Setup or compliance decline (MCC, TPV or mode rules). We check the merchant configuration; "
-           "a clear checkout message may reduce repeat attempts.")
-S_INTENT = "Moving more customers to the intent flow (tap the app button) may improve SR."
+S_CUST = "Customer side: the customer can retry or pay from another account or card."
+S_BANK = "The customer's bank decides this, so a different PG is unlikely to change it."
+S_TECH = "Technical and usually temporary, so a retry after some time may go through."
+S_PG = "Stopped at the gateway stage, before the customer's bank decided."
+S_MERCH = "Linked to the merchant's setup or category rules, so a retry the same way is unlikely to go through."
+S_INTENT = ("The request lapses if it is not approved in time. Requesting the merchant to show intent before collect may "
+            "improve SR, to be confirmed after a trial.")
+S_OTP = "Lost at the OTP step. The customer can retry or use another card."
+S_RISK = "Risk decisions tend to repeat for the same customer or amount, so a retry is unlikely to help."
 
 # --------------------------------------------------------------------------------------------- UPI (NPCI)
 UPI_CODES: dict[str, tuple[str, str, str, str]] = {
@@ -48,9 +48,9 @@ UPI_CODES: dict[str, tuple[str, str, str, str]] = {
             BANK, S_BANK),
     "U19": ("Request declined by customer's bank", "Customer's bank declined the payment request", BANK, S_BANK),
     "U16": ("Risk limit exceeded", "Payment stopped by NPCI or the bank's risk limit", BANK,
-            "Risk decline. We check if it is concentrated on one app, bank or amount band."),
+            S_RISK),
     "K1": ("Suspected fraud (customer's bank)", "Customer's bank declined based on its risk score", BANK,
-           "Risk decline. We check if it is concentrated on one app, bank or amount band."),
+           S_RISK),
     "U28": ("Customer's bank not available", "Customer's bank system was down or not responding", TECH, S_TECH),
     "XY": ("Customer's bank offline", "Customer's bank core system (CBS) was offline", TECH, S_TECH),
     "IR": ("Internal error at customer's bank", "Customer's bank could not process due to an internal error",
@@ -70,7 +70,7 @@ UPI_CODES: dict[str, tuple[str, str, str, str]] = {
     "HS": ("Customer's bank HSM down", "Customer's bank security module was down", TECH, S_TECH),
     "U66": ("Device check failed", "Customer's phone failed the UPI device-binding check", CUST, S_CUST),
     "ZE": ("Not permitted to this merchant VPA", "Merchant's UPI bank (payee PSP) refused payments to this VPA",
-           PG, "Payee-side decline. We check the terminal / VPA setup and routing for this merchant."),
+           PG, "The merchant's UPI ID is being refused on this terminal, so a terminal that accepts it may improve SR, to be confirmed after a trial."),
     "YG": ("Merchant error at payee PSP", "Merchant's UPI bank returned a merchant-side error "
            "(for TPV merchants: paid from a non-registered account)", MERCH, S_MERCH),
     "ZH": ("Invalid VPA", "The UPI ID used was not valid", CUST, S_CUST),
@@ -98,7 +98,7 @@ UPI_CODES: dict[str, tuple[str, str, str, str]] = {
     "HS3": ("Bank security module error", "Customer's bank had a security module (HSM) communication error",
             TECH, S_TECH),
     "M16": ("Declined by NPCI risk model", "NPCI's risk model declined the payment", BANK,
-            "Risk decline. We check if it is concentrated on one app, bank or amount band."),
+            S_RISK),
     "M3": ("Customer account blocked or frozen", "Customer's account is blocked or frozen", CUST, S_CUST),
     "B1": ("Mobile number changed at bank", "Mobile number linked to the customer's account was changed or removed",
            CUST, S_CUST),
@@ -123,10 +123,9 @@ UPI_CODES: dict[str, tuple[str, str, str, str]] = {
 # ---------------------------------------------------------------------------- cards / net banking (pgerrorcodes.reason)
 REASONS: dict[str, tuple[str, str, str, str]] = {
     "customer_did_not_enter_otp": ("OTP / 3DS not completed", "Customer did not finish the OTP or other 2FA step",
-                                   CUST, "Customer-side drop at authentication. We check if one issuer or network "
-                                         "shows much more of this (possible ACS issue)."),
+                                   CUST, S_OTP),
     "issuer_reject": ("OTP / 3DS not completed", "Customer did not finish the OTP or other 2FA step", CUST,
-                      "Customer-side drop at authentication. We check if one issuer shows much more of this."),
+                      S_OTP),
     "insufficient_funds": ("Insufficient funds", "Not enough balance or limit on the card / account", CUST, S_CUST),
     "insufficient_balance": ("Insufficient funds", "Not enough balance on the account", CUST, S_CUST),
     "invalid_cvv": ("Wrong CVV", "Customer entered an incorrect CVV", CUST, S_CUST),
@@ -140,12 +139,12 @@ REASONS: dict[str, tuple[str, str, str, str]] = {
     "pin_retry_exceeded_limit_at_bank_end.": ("PIN tries exceeded", "Too many wrong PIN / OTP attempts", CUST, S_CUST),
     "transaction_declined_due_to_suspected_fraud_at_bank_end.": (
         "Suspected fraud (issuer)", "Card issuer declined the payment as suspected fraud", BANK,
-        "Issuer risk decline. We check if it is concentrated on one issuer, network or amount band."),
+        S_RISK),
     "transaction_declined_due_to_suspected_fraud": (
         "Suspected fraud (issuer)", "Card issuer declined the payment as suspected fraud", BANK,
-        "Issuer risk decline. We check if it is concentrated on one issuer, network or amount band."),
+        S_RISK),
     "risk_denied": ("Risk declined (gateway)", "Payment rejected by risk checks before reaching the bank", PG,
-                    "Risk rule decline. We review which rule fired and whether it is too strict for this merchant."),
+                    "Blocked by a risk rule before the bank was asked, so changing PG is unlikely to help."),
     "gateway_error": ("Gateway error", "Payment could not be started or completed at the gateway", PG, S_PG),
     "debit_failed": ("Debit failed at bank", "Customer's bank declined without a specific reason", BANK, S_BANK),
     "declined_by_bank": ("Declined by bank", "Customer's bank declined the payment", BANK, S_BANK),
@@ -166,7 +165,7 @@ REASONS: dict[str, tuple[str, str, str, str]] = {
     "transaction_not_permitted_on_card": (
         "Not allowed by issuer", "Card issuer does not allow this payment on the card", BANK, S_BANK),
     "violation_of_law": ("Issuer policy decline", "Card issuer declined due to a policy or law restriction",
-                         BANK, S_MERCH),
+                         BANK, S_BANK),
     "invalid_card_authentication_data": ("Card authentication failed", "Issuer could not verify the card "
                                          "authentication data", BANK, S_BANK),
     "transaction_declined_due_to_a_technical_failure": (
@@ -244,11 +243,19 @@ def explain(is_upi: bool, txmsg: str | None, pgerrorcode: str | None, reason: st
         if code and label == "Unmapped failure":
             label = f"UPI code {code}"
     meaning = (description or "").strip() or "No mapped description for this error; read the bank message."
-    return label, meaning, side, SIDE_SUGGEST.get(side, "We check sample transactions for this error.")
+    if re.search(r"risk|fraud", label, re.I):
+        return label, meaning, side, S_RISK
+    return label, meaning, side, SIDE_SUGGEST.get(side, "The bank message gives no more detail than this.")
 
 
 # IFSC bank code -> bank name (UPI remitter bank). Unknown codes are shown as the code itself.
 IFSC_BANKS = {
+    "PPIW": "Wallets on UPI (PPI)", "ANDB": "Andhra Bank", "CORP": "Corporation Bank", "DCBL": "DCB Bank",
+    "NSPB": "NSDL Payments Bank", "KLGB": "Kerala Gramin Bank", "MAHG": "Maharashtra Gramin Bank",
+    "LAVB": "Lakshmi Vilas Bank", "NTBL": "Nainital Bank", "RMGB": "Rajasthan Marudhara Gramin Bank",
+    "GSCB": "Gujarat State Co-op Bank", "ABHY": "Abhyudaya Co-op Bank", "BACB": "Bassein Catholic Co-op Bank",
+    "NKGS": "NKGSB Co-op Bank", "STCB": "SBM Bank", "VARA": "Varachha Co-op Bank", "CLBL": "Capital SFB",
+    "RNSB": "Rajkot Nagarik Bank", "DNSB": "Dombivli Nagari Bank", "JSBP": "Janata Sahakari Bank",
     "SBIN": "State Bank of India", "HDFC": "HDFC Bank", "ICIC": "ICICI Bank", "UTIB": "Axis Bank",
     "KKBK": "Kotak Mahindra Bank", "BARB": "Bank of Baroda", "PUNB": "Punjab National Bank", "CNRB": "Canara Bank",
     "UBIN": "Union Bank of India", "BKID": "Bank of India", "IDIB": "Indian Bank", "IOBA": "Indian Overseas Bank",

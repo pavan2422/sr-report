@@ -51,6 +51,8 @@ class DataQuality:
     max_time: datetime | None = None
     partial_last_day: date | None = None
     partial_last_day_note: str = ""
+    # peer summaries without a day: "fail" (messages by PG / flow), "bank" (issuer), "amt" (amount band)
+    peer_extra: dict = field(default_factory=dict)
     mcc_peers: pl.DataFrame | None = None   # MCC peer benchmark rows (row_type = MCC_PEERS), enriched
     mcc: str = ""
 
@@ -96,7 +98,17 @@ def prepare(raw: pl.DataFrame) -> tuple[pl.DataFrame, DataQuality]:
     if "row_type" in df.columns:  # question 23625 v3: merchant rows + MCC peer benchmark rows
         rt = pl.col("row_type").cast(pl.Utf8).str.strip_chars().str.to_uppercase()
         peers = df.filter(rt == "MCC_PEERS").drop("row_type")
-        df = df.filter(rt != "MCC_PEERS").drop("row_type")
+        extra = {k: df.filter(rt == f"MCC_PEERS_{k.upper()}").drop("row_type") for k in ("fail", "bank", "amt")}
+        mid = df.filter(rt == "MCC_PEERS_MID")      # one anonymous row per peer merchant: cnt = attempts, amount = successes
+        if mid.height:
+            dq.peer_extra["mid"] = [(r[0].strip().upper(), int(float(r[1])), int(float(r[2]))) for r in mid.select(
+                pl.col("paymentmode", "cnt", "amount").cast(pl.Utf8)).iter_rows()]
+        df = df.filter(~rt.str.starts_with("MCC_PEERS").fill_null(False)).drop("row_type")
+        for k, x in extra.items():
+            if x.height:   # only the failure rows carry a day (first day covered); an old date lets the rest pass the same cleaning
+                day = pl.col("txtime").cast(pl.Utf8).str.strip_chars().replace("", None).fill_null("2020-01-01T00:00:00")
+                dq.peer_extra[k], _ = prepare(x.with_columns(day.alias("txtime"),
+                                                             pl.lit("MCC").alias("merchantid")))
         if "mcc" in df.columns:
             mccs = sorted({str(m) for m in df.get_column("mcc").drop_nulls().unique().to_list()})
             dq.mcc = ", ".join(mccs)

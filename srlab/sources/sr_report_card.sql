@@ -70,17 +70,49 @@ GROUP BY 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20
 
 UNION ALL
 
-SELECT 'MCC_PEERS', NULL, peers.mcc,
-       DATE_TRUNC('day', txtime), txstatus, paymentmode, NULL, pg, NULL, cardtype, cardcountry,
-       CASE WHEN paymentmode LIKE '%UPI%' THEN CASE WHEN NULLIF(bankname, '') IS NULL THEN 'COLLECT'
-            WHEN LOWER(bankname) LIKE '%qr%' THEN 'QR' ELSE 'INTENT' END END,
-       NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+-- One scan, four peer summaries (GROUPING SETS): daily view, card issuer / bank, amount band,
+-- and one row per peer merchant without its MID (cnt = attempts, amount = successes) for the peer count and rank.
+SELECT CASE WHEN GROUPING(d) = 0 THEN 'MCC_PEERS' WHEN GROUPING(bank) = 0 THEN 'MCC_PEERS_BANK'
+            WHEN GROUPING(mid) = 0 THEN 'MCC_PEERS_MID' ELSE 'MCC_PEERS_AMT' END,
+       NULL, mcc, d, txstatus, paymentmode, NULL, pg, bank, cardtype, cardcountry, flow,
+       NULL, NULL, NULL, NULL, NULL, NULL, NULL, amt_band, COUNT(*),
+       CASE WHEN GROUPING(mid) = 0 THEN SUM(CASE WHEN txstatus = 'SUCCESS' THEN 1 ELSE 0 END) ELSE SUM(amount) END
+FROM (
+  SELECT peers.mcc, peers.merchantid AS mid, DATE_TRUNC('day', txtime) AS d, txstatus, paymentmode, pg, cardtype, cardcountry, amount,
+         CASE WHEN paymentmode LIKE '%UPI%' THEN CASE WHEN NULLIF(bankname, '') IS NULL THEN 'COLLECT'
+              WHEN LOWER(bankname) LIKE '%qr%' THEN 'QR' ELSE 'INTENT' END END AS flow,
+         CASE WHEN paymentmode NOT LIKE '%UPI%' THEN bankname END AS bank,
+         CASE WHEN amount <= 1000 THEN '0-1k' WHEN amount <= 10000 THEN '1k-10k'
+              WHEN amount <= 50000 THEN '10k-50k' WHEN amount <= 100000 THEN '50k-1L'
+              WHEN amount <= 200000 THEN '1L-2L' ELSE '>2L' END AS amt_band
+  FROM cfsellers.cftransactions JOIN peers ON peers.merchantid = cfsellers.cftransactions.merchantid
+  WHERE txstatus != 'INIT_FAILED'
+    -- IN (subquery) first lets Redshift filter the big table before the join (about 9x faster than a plain join)
+    AND cfsellers.cftransactions.merchantid IN (SELECT merchantid FROM peers)
+    [[AND txtime >= {{start_date}}]]
+    [[AND txtime < DATEADD(day, 1, {{end_date}})]]
+    [[AND {{paymentmode}}]]
+) x
+GROUP BY GROUPING SETS (
+  (mcc, d, txstatus, paymentmode, pg, cardtype, cardcountry, flow),
+  (mcc, txstatus, paymentmode, bank),
+  (mcc, txstatus, paymentmode, amt_band),
+  (mcc, paymentmode, mid))
+HAVING GROUPING(mid) = 1 OR COUNT(*) >= 200
+
+UNION ALL
+
+-- UPI failure messages of the peers. Reading txmsg is the slow part, so this covers only the last 10 days of the range
+-- (txtime = first day covered). SUCCESS rows are included, so the rates are worked out within the same days.
+SELECT 'MCC_PEERS_FAIL', NULL, peers.mcc, MIN(DATE_TRUNC('day', txtime)), txstatus, paymentmode, NULL, pg, NULL, NULL, NULL,
+       CASE WHEN NULLIF(bankname, '') IS NULL THEN 'COLLECT' WHEN LOWER(bankname) LIKE '%qr%' THEN 'QR' ELSE 'INTENT' END,
+       NULL, NULL, CASE WHEN txstatus <> 'SUCCESS' THEN LEFT(UPPER(txmsg), 90) END, NULL, NULL, NULL, NULL, NULL,
        COUNT(*), SUM(amount)
 FROM cfsellers.cftransactions JOIN peers ON peers.merchantid = cfsellers.cftransactions.merchantid
-WHERE txstatus != 'INIT_FAILED'
-  -- IN (subquery) first lets Redshift filter the big table before the join (about 9x faster than a plain join)
+WHERE txstatus != 'INIT_FAILED' AND paymentmode LIKE '%UPI%'
   AND cfsellers.cftransactions.merchantid IN (SELECT merchantid FROM peers)
   [[AND txtime >= {{start_date}}]]
+  [[AND txtime >= DATEADD(day, -9, {{end_date}})]]
   [[AND txtime < DATEADD(day, 1, {{end_date}})]]
   [[AND {{paymentmode}}]]
-GROUP BY 3,4,5,6,8,10,11,12
+GROUP BY 3, 5, 6, 8, 12, 15

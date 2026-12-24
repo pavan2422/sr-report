@@ -11,9 +11,10 @@ XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 def render(df: pl.DataFrame, dq):
     st.header("Merchant SR Report")
-    st.caption("Summary + one sheet per mode (UPI, Credit Card, Debit Card, Prepaid Card, Net Banking) with the same "
-               "sections: key takeaways, top-level view, daily trend, flow / type split, PG-wise SR, bank SR, "
-               "amount bands and payment failure analysis with suggestions. Plus an MCC Avg SR sheet.")
+    st.caption("Summary + one sheet per mode (UPI, Credit Card, Debit Card, Prepaid Card, Net Banking): what the data says, "
+               "where attempts are lost, flow / app or network / card origin, PG-wise SR, bank SR, amount bands, failure analysis "
+               "and trends. Plus card failure details and an MCC Avg SR sheet. The explanations are worked out from the upload; keep "
+               "all dates selected to include the MCC failure and bank comparison.")
     peers = getattr(dq, "mcc_peers", None)
     if peers is None:
         st.warning("This file has no MCC benchmark rows, so the MCC Avg SR sheet will be empty. Download question "
@@ -48,7 +49,10 @@ def render(df: pl.DataFrame, dq):
             st.error("No rows for this selection.")
             return
         with st.spinner("Building…"):
-            st.session_state["mr_file"] = build_merchant_report(d, p, mcc, hide_pg=hide_pg, merchant_name=name.strip())
+            # the peer failure / issuer / amount summaries cover the whole download, so use them only for all dates, one MCC
+            full = isinstance(dr, (list, tuple)) and len(dr) == 2 and (dr[0], dr[1]) == (mn, mx) and "," not in mcc
+            st.session_state["mr_file"] = build_merchant_report(
+                d, p, mcc, hide_pg=hide_pg, merchant_name=name.strip(), extra=dq.peer_extra if full else None)
     if st.session_state.get("mr_file"):
         fname = f"SR_report_{(name.strip() or 'merchant').replace(' ', '_')}_{dr[0]:%d%b}-{dr[-1]:%d%b%Y}.xlsx"
         st.download_button("⬇️ Download merchant report", st.session_state["mr_file"], file_name=fname, mime=XLSX)
