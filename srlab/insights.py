@@ -194,6 +194,10 @@ class Ctx:
         bn, bs, bud, _ = self.base[key]
         rest_n, rest_s, rest = bn - n, bs - s, REST.get(key, "the rest") if self.mode == "UPI" or key == "bank_seg" else "the rest"
         sr, peer = s / n, self.peer_line(key, seg)
+        exp = ud - self.segfail[key].get(seg, {}).get(UD, 0)
+        if key == "flow_seg" and exp >= max(5, 0.01 * n):       # the user drop column holds expired collect requests here
+            peer = (f"{'All' if exp == ud else f'{exp:,}'} of the {ud:,} user drops here are collect requests that expired, which "
+                    f"some PGs record as a drop. {peer}").strip()
         if rest_n < MIN_N or n / bn >= 0.97:
             top = self._top_fails(self.segfail[key].get(seg, {}), n)
             return " ".join(x for x in [f"Carries {n / bn:.0%} of attempts, so it sets the overall SR.", top, peer] if x)

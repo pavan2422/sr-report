@@ -168,3 +168,10 @@ def test_routing_change_that_did_better_is_not_blamed_for_the_fall():
         rows += [row(190, **c, pg="NEWPG", txtime=day), row(10, **c, pg="NEWPG", txtime=day, txstatus="FAILED", txmsg="Declined")] if late else []
     t = text(build(rows)[0])
     assert "NEWPG went from 0% to 20%" in t and "unlikely to be the reason for the fall" in t and "Going back" not in t
+
+
+def test_expired_collects_recorded_as_drops_are_explained_in_the_row():
+    extra = row(100, pg="AXISUPI", upi_flow="COLLECT", upi_app="GOOGLE PAY", txstatus="USER_DROPPED", txmsg="U69::EXPIRED")
+    wb, *_ = build(INTENT_COLLECT + [extra])
+    r = next(r for r in rows_of(wb["UPI"]) if r[0] == "Collect")
+    assert "All of the 100 user drops here are collect requests that expired" in " ".join(str(c) for c in r)
