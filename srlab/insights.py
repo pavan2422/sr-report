@@ -533,7 +533,12 @@ class Ctx:
         a, b = self._counts(x, "pg").get(q, (0, 0, 0)), self._counts(y, "pg")[q]
         out = (f" Routing changed at the same time: {q} went from {a[0] / n1:.0%} to {b[0] / n2:.0%} of attempts, "
                f"with SR {p1(b[1] / b[0])} on it.")
-        if down and b[1] / b[0] < self.sr:
+        rest_n = n2 - b[0]
+        rest = (int(y["is_success"].sum()) - b[1]) / rest_n if rest_n >= MIN_N else None
+        if rest is not None and (b[1] / b[0] >= rest) == down:      # moves SR the other way, so it is not the reason
+            out += (f" The other PGs were at {p1(rest)} in those days, so this change is unlikely to be the reason for the "
+                    f"{'fall' if down else 'rise'}.")
+        elif down and b[1] / b[0] < self.sr:
             out += " Going back to the earlier routing may recover SR, to be confirmed after a trial."
         return out
 
@@ -548,6 +553,7 @@ class Ctx:
         out = f"{n / self.n:.0%} of attempts ({n:,}) are on cards issued outside India, where SR is {p1(s / n)}."
         if dn >= 30:
             out += f" Cards issued in India are at {p1(ds / dn)} ({dn:,} attempts)."
+        burst = False
         g = {r[0]: int(r[1]) for r in i.group_by("Day").agg(pl.col("w").sum()).iter_rows()}
         days = sorted(self.d["Day"].unique().to_list())
         for k in range(1, len(days)):
@@ -556,6 +562,7 @@ class Ctx:
             if g.get(days[k], 0) >= 5 * max(before[-1], 10):
                 out += (f" These foreign-card attempts went from about {sum(before) / len(before):,.0f} a day to about "
                         f"{sum(after) / len(after):,.0f} a day from {days[k]:%d %b}.")
+                burst = True
                 break
         bk = {r[0]: int(r[1]) for r in i.group_by(pl.col("bank_seg").cast(pl.Utf8)).agg(pl.col("w").sum()).iter_rows() if is_real(r[0])}
         cc = i["cardcountry"].cast(pl.Utf8).n_unique() if "cardcountry" in i.columns else 0
@@ -565,6 +572,10 @@ class Ctx:
             out += f" One issuer, {b}, is {bk[b] / n:.0%} of them" + (f", and {small:.0%} are up to Rs 1,000." if small >= 0.8 else ".")
         elif len(bk) >= 20:
             out += f" They come from {len(bk):,} issuers in {cc} countries" + (f", and {small:.0%} are up to Rs 1,000." if small >= 0.8 else ".")
+        one = bool(bk) and max(bk.values()) / n >= 0.5
+        if s / n >= 0.05 or not (burst or one or (small >= 0.8 and len(bk) >= 20)):     # low SR alone is not card testing
+            return out + (" These attempts are the main reason the overall SR is low. The data does not show whether they are "
+                          "real customers paying from abroad.")
         return out + (" This pattern suggests automated card testing rather than customers failing to pay, so the overall SR "
                       "does not describe real customers. A risk check on these attempts, and on whether the merchant needs "
                       "international cards, may help.")

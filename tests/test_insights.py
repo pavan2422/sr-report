@@ -146,3 +146,25 @@ def test_wording_rules():
         assert t[max(0, m.start() - 4):m.start()].endswith(" be "), t[m.start() - 60:m.end()]     # "to be confirmed after a trial"
     for bad in ("In line with the average", "We check", "more messages", "INIT_FAILED", "walkaway"):
         assert bad not in t, bad
+
+
+def test_foreign_cards_without_a_burst_are_not_called_card_testing():
+    rows = [row(15, **dict(CARD, amount_category="1k-10k"), pg="PAYNEXT3DS", bankname=f"BANK {i}", cardcountry="US",
+                txtime=f"2026-11-0{d}T00:00:00", **k) for i in range(8) for d in range(1, 6)
+            for k in ([{}] if i == 0 else [dict(txstatus="FAILED", txmsg="Declined")])]
+    rows += [row(40, **CARD, pg="HDFCFSS", bankname="HDFC BANK", cardcountry="IN", txtime=f"2026-11-0{d}T00:00:00") for d in range(1, 6)]
+    rows = [r.replace(",15,", ",5,") if ",SUCCESS," in r and "BANK 0" in r else r for r in rows]
+    t = text(build(rows)[0])
+    assert "issued outside India" in t and "card testing" not in t and "does not show whether they are real customers" in t
+
+
+def test_routing_change_that_did_better_is_not_blamed_for_the_fall():
+    c = dict(CARD, amount_category="1k-10k", bankname="HDFC BANK", cardcountry="IN")
+    rows = []
+    for d in range(1, 9):
+        day, late = f"2026-11-0{d}T00:00:00", d >= 5
+        rows += [row(500 if late else 800, **c, pg="OLDPG", txtime=day),
+                 row(300 if late else 200, **c, pg="OLDPG", txtime=day, txstatus="FAILED", txmsg="Declined")]
+        rows += [row(190, **c, pg="NEWPG", txtime=day), row(10, **c, pg="NEWPG", txtime=day, txstatus="FAILED", txmsg="Declined")] if late else []
+    t = text(build(rows)[0])
+    assert "NEWPG went from 0% to 20%" in t and "unlikely to be the reason for the fall" in t and "Going back" not in t
